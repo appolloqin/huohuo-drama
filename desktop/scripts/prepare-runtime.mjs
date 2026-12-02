@@ -105,14 +105,26 @@ function nodeDistUrls(archiveName) {
 function unpackZip(zipPath, destDir) {
   ensureDir(destDir)
   if (platform === 'win32') {
+    // Win10+ bsdtar 可解 zip。勿用 Expand-Archive：PowerShell 7 + 新 .NET 会报
+    // ExtractToDirectory overload count: "3"（GitHub Actions windows-latest 常见）。
+    const tar = spawnSync('tar', ['-xf', zipPath, '-C', destDir], {
+      cwd: desktopRoot,
+      env: childEnv(),
+      stdio: 'inherit',
+      windowsHide: true,
+    })
+    if (tar.status === 0) return
+    console.warn(`[prepare-runtime] tar zip extract failed (status=${tar.status}); fallback ZipFile API`)
+    const z = zipPath.replace(/'/g, "''")
+    const d = destDir.replace(/'/g, "''")
     run('powershell', [
       '-NoProfile',
       '-Command',
-      `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`,
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${z}', '${d}')`,
     ], desktopRoot)
-  } else {
-    run('unzip', ['-o', zipPath, '-d', destDir], desktopRoot)
+    return
   }
+  run('unzip', ['-o', zipPath, '-d', destDir], desktopRoot)
 }
 
 async function prepareNode() {
