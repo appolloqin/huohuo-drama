@@ -21,7 +21,17 @@ import {
   WEBNOVEL_REWRITE_LAYOUT_RULE,
   WEBNOVEL_STAT_FINGERPRINT_GUIDE,
 } from '../../agents/webnovel-prose-style.js'
-import { NOVEL_OUTLINE_STRUCTURE_HINT, NOVEL_OUTLINE_VOLUME_SECTION, NOVEL_OUTLINE_WORLD_SECTION, buildOutlineWorldHardRequirement } from '../../agents/novel-defaults.js'
+import {
+  NOVEL_OUTLINE_STRUCTURE_HINT,
+  NOVEL_OUTLINE_VOLUME_SECTION,
+  NOVEL_OUTLINE_WORLD_SECTION,
+  buildOutlineChapterInfoDeltaPremiseContract,
+  buildOutlineLockedPriorContinuityContract,
+  buildOutlinePremiseGoverningContract,
+  buildOutlinePremiseTimeProgressContract,
+  premiseForOutlinePrompt,
+  buildOutlineWorldHardRequirement,
+} from '../../agents/novel-defaults.js'
 import { buildNovelAgentSystem, buildNovelAgentSystemForDrama, novelAgentCompletionOptions } from './novel-agent-prompt.js'
 import { resolveSkillKeyFromGenreValue } from '../../common/novel/novel-genre-registry.js'
 import { polishNovelChapterProse, chapterLengthTokenBudget } from './novel-prose-polish.js'
@@ -333,7 +343,8 @@ export async function generateNovelWritingBrief(args: {
       bookOutline: meta.outline,
     })
     contextBlocks.push(
-      chapterNumber === 1 ? ctx.worldbuildingBlock : '',
+      // 第2章起仍带力量表述合同（worldbuildingBlock 在 ch≥2 仅为该合同）
+      ctx.worldbuildingBlock,
       chapterNumber === 1 ? ctx.outlineBlock : '',
       ctx.premiseBlock,
       ctx.structuredBlock,
@@ -564,9 +575,10 @@ async function generateOutlineSkeleton(
     `【书名】${title}`,
     genre ? `【题材】${genre}` : '',
     `【计划章数】${totalChapters}`,
-    `【创意/梗概】\n${premise}`,
+    `【创意/梗概】\n${premiseForOutlinePrompt(premise, 4000)}`,
+    buildOutlinePremiseGoverningContract(premise),
     settingInject?.trim() ? settingInject.trim() : '',
-    `【硬性要求】大纲开头必须是「${NOVEL_OUTLINE_WORLD_SECTION}」。${buildOutlineWorldHardRequirement(genre)}须含「${NOVEL_OUTLINE_VOLUME_SECTION}」，每卷写明卷名、章节范围与本卷大纲。${buildTitleSellHardRequirement(title, premise)}总纲【卖点偏转】【能力非常规用法】须点名书名硬钩。`,
+    `【硬性要求】须先按【创意/梗概】展开总纲与分卷（主线/卖点/代价不得另起）。大纲开头必须是「${NOVEL_OUTLINE_WORLD_SECTION}」。${buildOutlineWorldHardRequirement(genre)}须含「${NOVEL_OUTLINE_VOLUME_SECTION}」，每卷写明卷名、章节范围与本卷大纲。${buildTitleSellHardRequirement(title, premise)}总纲【卖点偏转】【能力非常规用法】须点名书名硬钩且与梗概同向。`,
     NO_THINKING_OUTPUT_RULE,
   ].filter(Boolean).join('\n\n')
 
@@ -590,10 +602,13 @@ async function generateVolumeChapterSummaries(args: {
   usedShortTitles?: string[]
   /** 局部重生成：已定稿分章压缩索引（非全文） */
   progressHint?: string
+  /** 书名卖点落地章（局部重生成=起始章；默认 1） */
+  titleSellLandingChapter?: number
 }, billing?: TextBillingContext): Promise<string> {
   const { skeleton, volume, title, premise, genre, totalChapters, prevTail } = args
   const usedShortTitles = (args.usedShortTitles || []).map((t) => t.trim()).filter(Boolean)
   const progressHint = (args.progressHint || '').trim()
+  const titleSellLand = Math.max(1, Math.floor(Number(args.titleSellLandingChapter) || 1))
   const count = volume.end - volume.start + 1
   const skillKey = resolveOutlineAgentSkillKey(args)
   const system = [
@@ -607,6 +622,8 @@ async function generateVolumeChapterSummaries(args: {
     '**短标题全书唯一**：禁止与已用标题重复（含前卷）；勿复用同名场面标签。',
     OUTLINE_CHAPTER_CONTINUITY_RULES,
     '章节号须与分卷设计完全一致，禁止跳号、重复或改写其他卷的章号。',
+    '本卷分章须遵循【创意/梗概】：信息增量与主线拍点展开梗概已立卖点/机制，禁止模板对峙置换梗概。',
+    buildOutlineChapterInfoDeltaPremiseContract(),
     '不要输出世界观、总纲、人物、分卷设计；不要「第一段/第二段」散文规划；不要前言套话。',
     `输出第一行必须是「第${volume.start}章：…」。`,
   ].join('\n')
@@ -621,9 +638,13 @@ async function generateVolumeChapterSummaries(args: {
     ? `【本卷规划】\n${volume.blurb}`
     : `【本卷】${volume.label}｜第 ${volume.start}～${volume.end} 章`
 
-  const titleSell = volume.start <= 1
-    ? buildTitleSellHardRequirement(title, premise)
-    : ''
+  // 整本/第1章：书名卖点首次立规；局部重生成：只用通用已定稿承接，不注入卖点从零立规
+  const titleSell =
+    titleSellLand === 1 && volume.start <= 1 && 1 <= volume.end
+      ? buildTitleSellHardRequirement(title, premise, 1)
+      : ''
+  const lockedContinuity =
+    titleSellLand > 1 ? buildOutlineLockedPriorContinuityContract(titleSellLand) : ''
   const usedTitleBlock = usedShortTitles.length
     ? `【已用短标题 — 本卷禁止复用】\n${usedShortTitles.slice(-80).join('、')}`
     : ''
@@ -633,7 +654,9 @@ async function generateVolumeChapterSummaries(args: {
     `【书名】${title}`,
     genre ? `【题材】${genre}` : '',
     `【全书章数】${totalChapters}`,
-    `【创意/梗概】\n${premise.slice(0, 1200)}`,
+    `【创意/梗概】\n${premiseForOutlinePrompt(premise)}`,
+    buildOutlinePremiseGoverningContract(premise),
+    lockedContinuity,
     `【全书骨架 — 分卷须严格遵守】\n${stripChapterSummarySection(skeleton).slice(0, 6000)}`,
     volSeed,
     seamTail ? `【上一卷末章概要 — 须自然衔接】\n${seamTail}` : '',
@@ -645,10 +668,10 @@ async function generateVolumeChapterSummaries(args: {
   const attemptOnce = async (mode: 'normal' | 'no-lines' | 'dedupe-titles') => {
     const task =
       mode === 'no-lines'
-        ? `【任务·重试】上一轮未写出「第N章」行。现在必须从「第${volume.start}章：」起，连续写到「第${volume.end}章：」，每章完整戏剧标签块；禁止只复述分卷规划。`
+        ? `【任务·重试】上一轮未写出「第N章」行。现在必须从「第${volume.start}章：」起，连续写到「第${volume.end}章：」，每章完整戏剧标签块；禁止只复述分卷规划；须按梗概展开。`
         : mode === 'dedupe-titles'
-          ? `【任务·重试】上一轮短标题与已用标题撞车。请重写第 ${volume.start}～${volume.end} 章；短标题必须全新，禁止出现：${usedShortTitles.slice(-40).join('、') || '（见已用列表）'}。`
-          : `【任务】完整输出第 ${volume.start} 章～第 ${volume.end} 章戏剧标签块（每章一整块，勿缩成一行）；卷末须有高潮或强钩子。`
+          ? `【任务·重试】上一轮短标题与已用标题撞车。请重写第 ${volume.start}～${volume.end} 章；短标题必须全新，禁止出现：${usedShortTitles.slice(-40).join('、') || '（见已用列表）'}；情节仍须遵循梗概。`
+          : `【任务】完整输出第 ${volume.start} 章～第 ${volume.end} 章戏剧标签块（每章一整块，勿缩成一行）；须按【创意/梗概】展开本卷卖点与主线；每章【信息增量】主条须回扣梗概本阶段进度，禁止只写战术破绽；卷末须有高潮或强钩子。`
     const user = [userBase, task, NO_THINKING_OUTPUT_RULE].join('\n\n')
 
     return (await chatCompletionText(
@@ -732,6 +755,7 @@ async function generateOutlineChapterTail(args: {
     `格式：每章先「第${fromChapter}章：短标题」这类阿拉伯数字章号，其下带齐全部戏剧标签。`,
     '「第N章：」后只写 2～12 字场面短标题；标题行禁止括号/破折号夹注；时间地点爽型分写标签行；短标题不得与已有章重复。',
     OUTLINE_CHAPTER_CONTINUITY_RULES,
+    buildOutlineChapterInfoDeltaPremiseContract(),
   ].join('\n')
   const options = await novelAgentCompletionOptions('novel_outline', {
     maxTokens: outlineVolumeMaxTokens(count),
@@ -741,6 +765,8 @@ async function generateOutlineChapterTail(args: {
   const user = [
     `【书名】${title}`,
     genre ? `【题材】${genre}` : '',
+    `【创意/梗概】\n${premiseForOutlinePrompt(premise)}`,
+    buildOutlinePremiseGoverningContract(premise),
     `【全书骨架】\n${stripChapterSummarySection(skeleton).slice(0, 4000)}`,
     progressHint
       ? `【已定稿分章索引】\n${progressHint}`
@@ -748,7 +774,7 @@ async function generateOutlineChapterTail(args: {
     usedTitles.length
       ? `【已用短标题 — 禁止复用】\n${usedTitles.slice(-80).join('、')}`
       : '',
-    `【任务】续写第 ${fromChapter}～${toChapter} 章完整戏剧标签块；写完第 ${toChapter} 章终局/收束；短标题须全新。`,
+    `【任务】续写第 ${fromChapter}～${toChapter} 章完整戏剧标签块；须按【创意/梗概】展开，写完第 ${toChapter} 章终局/收束；短标题须全新。`,
     NO_THINKING_OUTPUT_RULE,
   ].filter(Boolean).join('\n\n')
 
@@ -973,8 +999,11 @@ export async function regenerateNovelOutlineFromChapter(args: {
     const progressHint = [
       priorIndex,
       seamTime ? `【接缝时间锚】上一章【本章时间】=${seamTime}` : '',
-      `索引内事件已发生，禁止再写成首次发生；从第 ${from} 章起按分卷续写。`,
+      `索引内情节事件已发生，禁止再写成首次发生；从第 ${from} 章起按分卷续写。`,
+      buildOutlineLockedPriorContinuityContract(from),
+      buildOutlinePremiseTimeProgressContract(premise),
       '【本章时间】须承接接缝/索引末章日历正向推进（同日/次日/第N日后+时辰），禁止「某人到某地当夜」等情节句另起时间轴。',
+      '若梗概有时间绑定进度：相对前序日历前进时按规则推进状态；禁止整段冻结，也禁止一次跳过多档强行补差。',
     ].filter(Boolean).join('\n')
     let block = await generateVolumeChapterSummaries({
       skeleton,
@@ -986,6 +1015,7 @@ export async function regenerateNovelOutlineFromChapter(args: {
       totalChapters,
       usedShortTitles: titlesAcc,
       progressHint,
+      titleSellLandingChapter: from,
     }, billing)
     block = stripIncompleteTrailingChapter(block)
     const missInChunk = listMissingOutlineChaptersInRange(block, vol.start, vol.end)
@@ -1017,7 +1047,7 @@ export async function regenerateNovelOutlineFromChapter(args: {
   const progressHint = [
     priorIndex,
     seamTime ? `【接缝时间锚】上一章【本章时间】=${seamTime}` : '',
-    '索引内事件已发生，禁止再写成首次发生。',
+    '索引内事实已发生，禁止再写成首次发生。',
     '【本章时间】须承接接缝/索引末章日历正向推进，禁止情节事件句另起时间轴。',
   ].filter(Boolean).join('\n')
   let outline = `${base.trim()}\n\n${parts.map((p) => p.trim()).filter(Boolean).join('\n\n')}`.replace(/\n{3,}/g, '\n\n')
@@ -1038,6 +1068,8 @@ export async function regenerateNovelOutlineFromChapter(args: {
     title,
     premise,
     billing,
+    // 缺的书名卖点在起始章补上，不回头改第1章定稿
+    titleSellLandingChapter: from,
   })
 }
 
@@ -1072,9 +1104,10 @@ async function generateNovelOutlineSingleShot(
     `【书名】${title}`,
     genre ? `【题材】${genre}` : '',
     `【计划章数】${totalChapters}`,
-    `【创意/梗概】\n${premise}`,
+    `【创意/梗概】\n${premiseForOutlinePrompt(premise, 4000)}`,
+    buildOutlinePremiseGoverningContract(premise),
     settingInject?.trim() ? settingInject.trim() : '',
-    `【硬性要求】大纲开头必须是「${NOVEL_OUTLINE_WORLD_SECTION}」。${buildOutlineWorldHardRequirement(genre)}须含「${NOVEL_OUTLINE_VOLUME_SECTION}」，每卷写明卷名、章节范围与本卷大纲。分章概要必须写满第 ${totalChapters} 章，不得中途截断。「第N章：」后只写 2～12 字场面短标题，标题行禁止括号夹注；时间/地点/爽型分写标签行。新地点/道具须有出场来由；【冲突层】仅外部/人际/自我。${buildTitleSellHardRequirement(title, premise)}`,
+    `【硬性要求】须先按【创意/梗概】展开全书大纲（主线/卖点/代价不得另起）。大纲开头必须是「${NOVEL_OUTLINE_WORLD_SECTION}」。${buildOutlineWorldHardRequirement(genre)}须含「${NOVEL_OUTLINE_VOLUME_SECTION}」，每卷写明卷名、章节范围与本卷大纲。分章概要必须写满第 ${totalChapters} 章，不得中途截断。「第N章：」后只写 2～12 字场面短标题，标题行禁止括号夹注；时间/地点/爽型分写标签行。新地点/道具须有出场来由；【冲突层】仅外部/人际/自我。${buildTitleSellHardRequirement(title, premise)}`,
     NO_THINKING_OUTPUT_RULE,
   ].filter(Boolean).join('\n\n')
 

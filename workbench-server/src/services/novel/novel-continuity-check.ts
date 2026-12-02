@@ -750,7 +750,7 @@ export async function checkNovelChapterContinuity(args: {
     chapterNumber,
     hard: local.hard.length,
     rule: local.rule.length,
-    seam: seamVerdict?.verdict ?? 'n/a',
+    seam: seamVerdict?.place_continuity ?? 'n/a',
   })
 
   // 因果模式未走 runLocalContinuityAudit，补拦「无铺垫怀孕」等重大生理状态发明 + 稳定年龄

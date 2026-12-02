@@ -167,8 +167,8 @@ export function parseOutlineBookFields(outline: string): Partial<OutlineBookFiel
 
 /**
  * 局部重生成用：第 1～(beforeChapter-1) 章压缩索引（每章一行，非全文）。
- * 格式：第k章｜短标题｜本章时间｜局面变化
- * （必须带时间，否则续写易用「某人到某地当夜」等情节句另起日历）
+ * 格式：第k章｜短标题｜本章时间｜局面变化｜信息增量摘要
+ * （时间防另起日历；信息增量摘要防已兑现进度被当成新揭晓，不另开专用摘录块）
  */
 export function extractOutlinePriorChapterIndex(
   outline: string,
@@ -190,9 +190,13 @@ export function extractOutlinePriorChapterIndex(
     const stakes = (extractTagBlock(section, '局面变化') || '')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 100)
+      .slice(0, 80)
+    const infoDelta = (extractTagBlock(section, '信息增量') || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80)
     lines.push(
-      `第${n}章｜${title}｜${time || '（无时间）'}｜${stakes || '（无局面变化）'}`,
+      `第${n}章｜${title}｜${time || '（无时间）'}｜${stakes || '（无局面变化）'}｜${infoDelta || '（无信息增量）'}`,
     )
   }
   if (!lines.length) return ''

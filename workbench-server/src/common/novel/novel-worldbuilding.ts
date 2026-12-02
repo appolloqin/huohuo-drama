@@ -64,6 +64,79 @@ export function outlineHasCultivationRealmChain(section: string, genre?: string)
   return true
 }
 
+/**
+ * 从大纲【世界观设定】抽出力量表述硬合同（题材无关）。
+ * - 有命名小阶（初期/中期/后期/…）→ 禁止正文改用「X层/X重」
+ * - 有层/重小阶 → 禁止另造命名小阶
+ * - 无力量体系 → 空串
+ */
+export function buildOutlinePowerExpressionContract(outline?: string, genre?: string): string {
+  const world = extractOutlineWorldBlock(outline || '', 2400)
+  if (!world.trim()) return ''
+  if (!outlineHasCultivationRealmChain(world, genre) && !/修炼体系|力量体系|境界链|品阶链/.test(world)) {
+    return ''
+  }
+
+  const cultLine = (world.split('\n').find((l) => /修炼体系|力量体系|境界链|品阶链/.test(l)) || '')
+    .replace(/^[-*•\s]+/, '')
+    .replace(/\*\*/g, '')
+    .trim()
+
+  const namedMinorHit = world.match(
+    /(?:细分|小阶)[^。\n]{0,12}((?:初期|中期|后期|巅峰|圆满|大圆满)(?:[、，,/]|与|及|到|至|～|~)[^。\n]{0,36})/,
+  )
+  const hasNamedMinors =
+    Boolean(namedMinorHit)
+    || (/初期/.test(world) && /中期/.test(world) && /后期/.test(world)
+      && /小阶|细分/.test(world))
+  const namedSeq = (namedMinorHit?.[1] || '初期、中期、后期、巅峰、圆满')
+    .replace(/\s+/g, '')
+    .replace(/五小阶.*$/, '')
+    .trim()
+
+  const canonUsesLayer =
+    /(?:小阶|细分)[^。\n]{0,24}[层重]/.test(world)
+    || (/(?:按|以)[^。\n]{0,8}[层重]/.test(world) && !hasNamedMinors)
+
+  const lines = [
+    '【力量表述硬合同】正文能力/境界/品阶档位须与大纲【世界观设定】字面一致，禁止自造别称或另一套进阶单位。',
+  ]
+  if (cultLine) {
+    lines.push(`大纲摘录：${cultLine.slice(0, 320)}${cultLine.length > 320 ? '…' : ''}`)
+  }
+  if (hasNamedMinors) {
+    lines.push(
+      `大境内小阶须用命名档（${namedSeq}），禁止写成「XX二层/三层/二重」等数词层重（除非大纲明文以层/重为小阶）。`,
+    )
+  } else if (canonUsesLayer) {
+    lines.push('大境内层级须用大纲规定的层/重/阶数词，禁止另造「初期/中期/后期」命名小阶（除非大纲已写）。')
+  }
+  lines.push('本章大纲已写明的档位（如锻身境巅峰、灵血）须原样承接，勿改写成另一体系说法。')
+  return lines.join('')
+}
+
+/**
+ * 正文是否相对大纲力量小阶表述漂移（通用检测，供校验/提示）。
+ * 命名小阶体系下出现「体系名+数词+层/重」→ 命中。
+ */
+export function detectOutlinePowerExpressionDrift(prose: string, outline?: string, genre?: string): string | null {
+  const contract = buildOutlinePowerExpressionContract(outline, genre)
+  if (!contract || !/命名档/.test(contract)) return null
+  const text = prose || ''
+  const layerHit = text.match(/([\u4e00-\u9fa5]{1,6})([一二三四五六七八九十两\d]+)([层重])/g)
+  if (!layerHit?.length) return null
+  // 排除与大纲无关的日常量词误伤较少：要求前缀像境界大境（含「境」或出现在合同摘录中）
+  const cultSlice = contract.match(/大纲摘录：([^\n]+)/)?.[1] || ''
+  const suspects = layerHit.filter((raw) => {
+    const sys = raw.replace(/[一二三四五六七八九十两\d]+[层重]$/, '')
+    if (/境$/.test(sys)) return true
+    if (cultSlice && cultSlice.includes(sys.replace(/境$/, ''))) return true
+    return /锻身|聚元|凝府|化灵|淬体|凝气|筑基|炼气|金丹|元婴|化神|炼体|练气/.test(sys)
+  })
+  if (!suspects.length) return null
+  return `力量小阶表述漂移：大纲为命名小阶，正文出现「${suspects.slice(0, 3).join('、')}」`
+}
+
 /** 第 1 章世界观注入块；无真实块时返回空字符串（勿注入修真占位） */
 export function buildChapter1WorldIntroBlock(args: {
   outline?: string
@@ -105,6 +178,7 @@ export function buildChapter1WorldIntroBlock(args: {
       '3. 禁止把无修真力量体系的现实/年代题材写成修真升级文',
     ]
 
+  const powerContract = buildOutlinePowerExpressionContract(args.outline, args.genre)
   return [
     hasRealmChain
       ? '【第1章须介绍的世界观 — 正文前 1/3 须充分展开，名称须与下列完全一致】'
@@ -113,5 +187,6 @@ export function buildChapter1WorldIntroBlock(args: {
     bullets.length ? '\n要点：\n' + bullets.join('\n') : '',
     '',
     ...writeRules,
+    powerContract,
   ].filter(Boolean).join('\n')
 }

@@ -1,7 +1,8 @@
 /**
  * 书名/梗概卖点 ↔ 大纲对齐（题材无关结构合同）
- * - 从书名冒号后钩子与「数词+量级名词」抽出硬钩（字面来自书名，不扩写题材词表）
- * - 硬钩须在第1章【信息增量】【盼】落地；禁止只写在总纲/分卷终局
+ * - 从书名冒号后钩子抽出硬钩；量级仅当含「万/亿」尺度时抽取（禁止把「一日一X」误当量级）
+ * - 第1章【信息增量】须以卖点为主条写清可核对事实；禁止句尾「目标仍是…」挂名
+ * - 禁止贴具体书示范句（如「眼前先得到一笔较小的」）
  */
 import { extractTagBlock, sliceOutlineChapterSection } from './novel-outline-drama-fields.js'
 import { outlineBeatCoveredIn } from './novel-outline-beat-cover.js'
@@ -9,15 +10,18 @@ import { outlineBeatCoveredIn } from './novel-outline-beat-cover.js'
 const TITLE_HOOK_MAX = 8
 
 /**
- * 书名中的量级卖点：数词 + 可选万/亿/级 + 1～3 字名词
- * （结构抽取，不绑定兵/灵石等具体题材）
+ * 量级尺度：须含万/亿（或百万/千万），避免「数词+普通名词」误伤机制书名。
  */
 const TITLE_MAGNITUDE_RE =
-  /(?:[零一二两三四五六七八九十百千万亿]+|[0-9]+(?:\.[0-9]+)?)(?:万|亿)?(?:级|[\u4e00-\u9fff]{1,3})/g
+  /(?:百万|千万|(?:[零一二两三四五六七八九十百千两]+万|[零一二两三四五六七八九十两]+亿|[0-9]+(?:\.[0-9]+)?(?:万|亿)))(?:级|[\u4e00-\u9fff]{0,3})?/g
 
 /** 分章标签里常见的「另一小数额」——用于检测量级被顶替（不含章号） */
 const OTHER_QTY_RE =
   /[一二两三四五六七八九十][一二三四五六七八九十百千]*|[1-9]\d{0,3}(?:万|亿|百|千)?/
+
+/** 句尾挂名：把书名钩塞进「(完整)目标仍是…」从句，算未突出 */
+const DEFERRED_GOAL_CLAUSE_RE =
+  /(?:——|–|-)?(?:完整)?目标(?:\/总量|／总量)?仍是[^。；\n]{0,80}/g
 
 function uniqKeepOrder(items: string[]): string[] {
   const seen = new Set<string>()
@@ -38,10 +42,16 @@ export function extractTitleSellHooks(title?: string, premise?: string): string[
   if (!t) return []
   const hooks: string[] = []
 
-  // 冒号/破折号后的商业钩（字面整段）
+  // 冒号/破折号后的商业钩（整段 + 逗号切开的短钩，≥4 字）
   const parts = t.split(/[：:——]/)
   const after = parts.slice(1).join('').trim()
-  if ([...after].length >= 4) hooks.push(after)
+  if ([...after].length >= 4) {
+    hooks.push(after)
+    for (const piece of after.split(/[，,、；;]/)) {
+      const s = piece.trim()
+      if ([...s].length >= 4) hooks.push(s)
+    }
+  }
 
   for (const m of t.matchAll(TITLE_MAGNITUDE_RE)) {
     if (m[0]) hooks.push(m[0])
@@ -67,14 +77,19 @@ function earlyBookTags(outline: string): string {
   ].join('\n')
 }
 
-/** 书名卖点分章落地窗口：仅第1章 */
-function chapterOneSection(outline: string): string {
-  return sliceOutlineChapterSection(outline || '', 1)
+/** 书名卖点分章落地窗口（默认第1章；局部重生成可为指定起始章） */
+function normalizeLandingChapter(chapter?: number): number {
+  const n = Math.floor(Number(chapter))
+  return n >= 1 ? n : 1
 }
 
-/** 第1章卖点相关标签（信息增量+盼，避免章号干扰量级检测） */
-function chapterOneSellTags(outline: string): string {
-  const section = chapterOneSection(outline)
+function landingChapterSection(outline: string, landingChapter = 1): string {
+  return sliceOutlineChapterSection(outline || '', normalizeLandingChapter(landingChapter))
+}
+
+/** 落地章卖点相关标签（信息增量+盼，避免章号干扰量级检测） */
+function landingSellTags(outline: string, landingChapter = 1): string {
+  const section = landingChapterSection(outline, landingChapter)
   return [
     extractTagBlock(section, '信息增量') || '',
     extractTagBlock(section, '盼') || '',
@@ -83,11 +98,15 @@ function chapterOneSellTags(outline: string): string {
   ].join('\n')
 }
 
-/** 量级短语的数词段（去掉尾部名词/级） */
+function landingInfoDelta(outline: string, landingChapter = 1): string {
+  return extractTagBlock(landingChapterSection(outline, landingChapter), '信息增量') || ''
+}
+
+/** 量级短语的尺度核（百万/十亿等） */
 export function titleMagnitudeAmount(titleMag: string): string {
   const p = titleMag.replace(/\s+/g, '')
   const m = p.match(
-    /^((?:[零一二两三四五六七八九十百千万亿]+|[0-9]+(?:\.[0-9]+)?)(?:万|亿)?)(级|[\u4e00-\u9fff]{1,3})$/,
+    /^(百万|千万|(?:[零一二两三四五六七八九十百千两]+万|[零一二两三四五六七八九十两]+亿|[0-9]+(?:\.[0-9]+)?(?:万|亿)))/,
   )
   return m?.[1] || p
 }
@@ -108,7 +127,7 @@ export function extractScaleAmountTokens(text: string): string[] {
   return [...new Set(out)]
 }
 
-/** 书名中的量级数词（如百万）；无量级书名则空 */
+/** 书名中的量级数词（如百万）；无万/亿尺度则空 */
 export function extractTitleScaleAmount(title?: string): string {
   const mag = (title || '').match(TITLE_MAGNITUDE_RE)?.[0]
   if (!mag) return ''
@@ -126,14 +145,42 @@ function hookCoveredIn(haystack: string, hook: string): boolean {
     return scales.every(s => h.includes(s))
   }
   const mag = p.match(
-    /^((?:[零一二两三四五六七八九十百千万亿]+|[0-9]+)(?:万|亿)?)(级|[\u4e00-\u9fff]{1,3})$/,
+    /^(百万|千万|(?:[零一二两三四五六七八九十百千两]+万|[零一二两三四五六七八九十两]+亿|[0-9]+(?:\.[0-9]+)?(?:万|亿)))([\u4e00-\u9fff]{0,3})$/,
   )
   if (mag) {
     const [, amount, unit] = mag
-    if (amount && unit && h.includes(amount) && h.includes(unit)) return true
+    if (amount && h.includes(amount) && (!unit || h.includes(unit))) return true
     return false
   }
   if (outlineBeatCoveredIn(h, p)) return true
+  return false
+}
+
+/**
+ * 钩子是否仅出现在「目标仍是…」挂名从句中（去掉后信息增量不再覆盖该钩）。
+ */
+export function hookOnlyAsDeferredGoal(infoDelta: string, hook: string): boolean {
+  const raw = (infoDelta || '').replace(/\s+/g, '')
+  const h = hook.replace(/\s+/g, '')
+  if (!h || [...h].length < 2) return false
+  if (!hookCoveredIn(raw, h)) return false
+  const stripped = raw.replace(DEFERRED_GOAL_CLAUSE_RE, '')
+  return !hookCoveredIn(stripped, h)
+}
+
+/**
+ * 【信息增量】是否突出了至少一个书名钩（去掉挂名从句后仍能覆盖）。
+ */
+export function infoDeltaHighlightsTitleSell(infoDelta: string, hooks: string[]): boolean {
+  const delta = (infoDelta || '').trim()
+  if (!delta || !hooks.length) return false
+  const stripped = delta.replace(/\s+/g, '').replace(DEFERRED_GOAL_CLAUSE_RE, '')
+  const ordered = [...hooks].sort((a, b) => [...a].length - [...b].length)
+  for (const hook of ordered) {
+    if (!hookCoveredIn(delta, hook)) continue
+    // 去掉「完整目标仍是…」后仍覆盖 → 主条突出；否则只是句尾挂名
+    if (hookCoveredIn(stripped, hook)) return true
+  }
   return false
 }
 
@@ -144,48 +191,84 @@ export type TitleSellAlignResult = {
 }
 
 /**
- * 第1章分章须兑现书名硬钩；量级不得只写在总纲/终局，也不得被无关小数额顶替。
+ * 书名硬钩须在分章【信息增量】突出（非句尾挂名）；真量级不得只写在总纲。
+ * @param landingChapter 默认 1。
+ *   - =1：验第1章首次立规
+ *   - >1（局部重生成起始章）：若第1～landing 任一章已突出则过关（承接已定稿，不逼起始章从零重开）；
+ *     仅当此前各章都未突出时，才要求起始章写出与书名钩相关的本阶段增量主条
  */
 export function assertOutlineTitleSellAlignment(
   outline: string,
   title?: string,
   premise?: string,
+  landingChapter = 1,
 ): TitleSellAlignResult {
   const hooks = extractTitleSellHooks(title, premise)
   if (!hooks.length) return { ok: true, reasons: [], hooks }
 
+  const land = normalizeLandingChapter(landingChapter)
   const book = earlyBookTags(outline || '')
-  const ch1 = chapterOneSection(outline || '')
-  const sellTags = chapterOneSellTags(outline || '')
-  const ch1Window = [ch1, sellTags].join('\n')
 
-  if ([...ch1.replace(/\s+/g, '')].length < 40) {
-    return { ok: false, reasons: ['第1章分章过短，无法核对书名卖点'], hooks }
+  // 局部重生成：前序已突出书名卖点 → 视为已对齐，不逼第 N 章从零立规
+  if (land > 1) {
+    for (let ch = 1; ch <= land; ch++) {
+      const delta = landingInfoDelta(outline || '', ch)
+      const tags = landingSellTags(outline || '', ch)
+      const win = [landingChapterSection(outline || '', ch), tags].join('\n')
+      const scaleAmount = extractTitleScaleAmount(title)
+      const hookOk = hooks.some(h => hookCoveredIn(win, h)) && infoDeltaHighlightsTitleSell(delta, hooks)
+      const scaleOk = !scaleAmount || scaleAmount.length < 2 || win.includes(scaleAmount)
+      if (hookOk && scaleOk) return { ok: true, reasons: [], hooks }
+    }
+  }
+
+  const section = landingChapterSection(outline || '', land)
+  const sellTags = landingSellTags(outline || '', land)
+  const infoDelta = landingInfoDelta(outline || '', land)
+  const landWindow = [section, sellTags].join('\n')
+
+  if ([...section.replace(/\s+/g, '')].length < 40) {
+    return { ok: false, reasons: [`第${land}章分章过短，无法核对书名卖点`], hooks }
   }
 
   const reasons: string[] = []
-  const missing = hooks.filter(h => !hookCoveredIn(ch1Window, h))
-  if (missing.length) {
+  const anyHook = hooks.some(h => hookCoveredIn(landWindow, h))
+  if (!anyHook) {
     reasons.push(
-      `书名卖点未写入第1章：${missing.slice(0, 4).join('、')}（须在【信息增量】【盼】落地；禁止只写在总纲/分卷终局）`,
+      land > 1
+        ? `第1～${land}章均未写入书名卖点：${hooks.slice(0, 4).join('、')}（须在起始章【信息增量】承接前序写本阶段增量主条；禁止从零重开已发生进度）`
+        : `书名卖点未写入第${land}章：${hooks.slice(0, 4).join('、')}（须在【信息增量】主条落地；禁止只写在总纲/分卷终局）`,
     )
   }
 
-  const titleMag = (title || '').match(TITLE_MAGNITUDE_RE)?.[0]
-  if (titleMag) {
-    const amount = titleMagnitudeAmount(titleMag)
-    const inCh1 = amount.length >= 2 && (ch1Window.includes(amount) || sellTags.includes(amount))
-    const inBookOnly = amount.length >= 2 && !inCh1 && book.includes(amount)
+  if (!infoDeltaHighlightsTitleSell(infoDelta, hooks)) {
+    reasons.push(
+      land > 1
+        ? `第1～${land}章【信息增量】均未突出书名卖点：起始章须承接已定稿写本阶段与书名钩相关的增量主条（禁止从零重开、禁止句尾挂名）`
+        : `第${land}章【信息增量】未突出书名卖点：须把书名硬钩写成可核对的主条事实（规则/机制/承诺），禁止只在句尾用「完整目标仍是…」挂名`,
+    )
+  }
+
+  const scaleAmount = extractTitleScaleAmount(title)
+  if (scaleAmount) {
+    const titleMag = (title || '').match(TITLE_MAGNITUDE_RE)?.[0] || scaleAmount
+    const inInfo = infoDelta.replace(/\s+/g, '').includes(scaleAmount)
+    const inLand = scaleAmount.length >= 2 && (landWindow.includes(scaleAmount) || sellTags.includes(scaleAmount))
+    const inBookOnly = scaleAmount.length >= 2 && !inLand && book.includes(scaleAmount)
     if (inBookOnly) {
       reasons.push(
-        `书名量级「${titleMag}」仅出现在总纲/偏转标签，未写入第1章分章；须在第1章交代通向「${amount}」的目标，禁止推到卷末/终局`,
+        `书名量级尺度「${titleMag}」仅出现在总纲/偏转标签，未写入分章；须在第${land}章【信息增量】交代尺度「${scaleAmount}」`,
       )
     }
-    // 量级缩水：第1章卖点标签出现其他数额，却不见书名数词段
     const hasOtherQty = OTHER_QTY_RE.test(sellTags.replace(/\s+/g, ''))
-    if (hasOtherQty && !inCh1 && amount.length >= 2) {
+    if (hasOtherQty && !inLand && scaleAmount.length >= 2) {
       reasons.push(
-        `第1章【信息增量】【盼】用了其他数额，却未点名书名量级「${titleMag}」（须同章写清目标/阶梯仍是「${amount}」）`,
+        `第${land}章【信息增量】【盼】用了其他数额，却未点名书名尺度「${scaleAmount}」（须同章写清尺度字面）`,
+      )
+    }
+    if (inLand && !inInfo && scaleAmount.length >= 2) {
+      reasons.push(
+        `书名量级尺度「${scaleAmount}」须写入第${land}章【信息增量】主条，不能只写在其他标签`,
       )
     }
   }
@@ -193,20 +276,29 @@ export function assertOutlineTitleSellAlignment(
   return { ok: reasons.length === 0, reasons: [...new Set(reasons)], hooks }
 }
 
-/** 注入大纲生成的硬性书名合同（辅助模型；闸门在 assert） */
-export function buildTitleSellHardRequirement(title?: string, premise?: string): string {
+/**
+ * 书名卖点生成合同：仅用于首次立规窗口（默认第1章）。
+ * 局部重生成（起始章>1）不要注入本函数——改用已定稿承接合同，避免逼模型从零重开卖点。
+ */
+export function buildTitleSellHardRequirement(
+  title?: string,
+  premise?: string,
+  landingChapter = 1,
+): string {
+  const land = normalizeLandingChapter(landingChapter)
+  // 局部重生成不走「书名卖点首次立规」合同
+  if (land > 1) return ''
   const hooks = extractTitleSellHooks(title, premise)
   if (!hooks.length) return ''
-  const mag = (title || '').match(TITLE_MAGNITUDE_RE)?.[0]
-  const amount = mag ? titleMagnitudeAmount(mag) : ''
-  const magLine = amount
-    ? `第1章【信息增量】与【盼】必须字面出现「${amount}」：可写「眼前先得到一笔较小的，目标/总量仍是${mag}」；禁止只把「${mag}」写在分卷高潮、卷末或终局。`
+  const scaleAmount = extractTitleScaleAmount(title)
+  const scaleLine = scaleAmount
+    ? `若书名含量级尺度，第${land}章【信息增量】须字面出现「${scaleAmount}」；可同时写眼前较小一步，但尺度字面不得省略、不得只写在总纲/卷末。`
     : ''
   return [
     `【书名卖点硬合同】书名钩子：${hooks.join('、')}。`,
-    '第1章【信息增量】与【盼】必须写清该书名卖点如何落地；总纲【卖点偏转】【能力非常规用法】可点名同一卖点，但不能替代第1章分章。',
-    magLine,
-    '若第1章还拿不到书名上的全量，必须在同一章分章标签写明完整目标仍是书名硬钩，禁止改成无关小数额或推迟到后文规划。',
+    `第${land}章【信息增量】必须把书名卖点写成**主条**（可核对事实：是什么 / 怎么运作 / 代价或节奏，至少写清其一），禁止只在句尾用「完整目标仍是…」「目标仍是…」挂名点到为止。`,
+    `【盼】须回扣同一卖点缺口；总纲【卖点偏转】【能力非常规用法】可点名，但不能替代第${land}章【信息增量】。`,
+    scaleLine,
   ].filter(Boolean).join('')
 }
 
@@ -221,19 +313,14 @@ export function buildChapterTitleSellHardRequirement(
   if (chapterNumber !== 1) return ''
   const hooks = extractTitleSellHooks(title, premise)
   if (!hooks.length) return ''
-  const mag = (title || '').match(TITLE_MAGNITUDE_RE)?.[0]
-  const amount = mag ? titleMagnitudeAmount(mag) : ''
-  const magLine = amount
-    ? [
-      `书名量级（同场面两步，机制以【信息增量】为准）：`,
-      `①写出眼前得到的这一笔/这一步；②写清它和字面「${amount}」的关系（目标/总量/上限/累计）。`,
-      `正文须出现字面「${amount}」；禁止只写眼前小数额、却不提「${amount}」这个目标。`,
-    ].join('')
+  const scaleAmount = extractTitleScaleAmount(title)
+  const scaleLine = scaleAmount
+    ? `书名含尺度「${scaleAmount}」：正文须字面出现该尺度；可写眼前较小一步，但不得省略尺度字面。`
     : ''
   return [
     `【书名卖点·写引导｜第1章】钩子：${hooks.join('、')}。`,
-    '正文场面化写出书名卖点（勿只写无关压力而丢掉书名硬钩）；具体机制/道具跟大纲，勿另造题材套路。',
-    magLine,
+    '正文场面化写出书名卖点主事实（规则/机制/承诺），勿只写无关压力或句尾挂名；具体道具跟大纲，勿另造题材套路。',
+    scaleLine,
   ].filter(Boolean).join('')
 }
 
@@ -255,22 +342,18 @@ export function assertChapterTitleSellAlignment(
   }
 
   const reasons: string[] = []
-  const missing = hooks.filter(h => !hookCoveredIn(window, h))
-  if (missing.length) {
+  if (!hooks.some(h => hookCoveredIn(window, h))) {
     reasons.push(
-      `第1章正文未兑现书名卖点：${missing.slice(0, 4).join('、')}（须场面化点名书名硬钩；量级须字面出现或写清目标）`,
+      `第1章正文未兑现书名卖点：${hooks.slice(0, 4).join('、')}（须场面化写出书名硬钩；有尺度须字面出现）`,
     )
   }
 
-  const titleMag = (title || '').match(TITLE_MAGNITUDE_RE)?.[0]
-  if (titleMag) {
-    const amount = titleMagnitudeAmount(titleMag)
-    // 硬闸：书名量级数词必须字面出现（可同时写小数额到账）；不再依赖「有无其他数额」才检
-    if (amount.length >= 2 && !window.includes(amount)) {
-      reasons.push(
-        `第1章未点明书名量级「${titleMag}」字面「${amount}」（可写「今日只到账部分，目标仍是${titleMag}」；禁止只写小数额）`,
-      )
-    }
+  const scaleAmount = extractTitleScaleAmount(title)
+  if (scaleAmount && scaleAmount.length >= 2 && !window.includes(scaleAmount)) {
+    const titleMag = (title || '').match(TITLE_MAGNITUDE_RE)?.[0] || scaleAmount
+    reasons.push(
+      `第1章未点明书名量级尺度「${titleMag}」字面「${scaleAmount}」（可写眼前较小一步，但尺度字面不得省略）`,
+    )
   }
 
   return { ok: reasons.length === 0, reasons: [...new Set(reasons)], hooks }

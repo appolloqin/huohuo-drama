@@ -69,7 +69,12 @@ export function preferCustomChapterOutline(custom: string, bookSection: string):
   return book || fb
 }
 
-function collectBookDramaGaps(outline: string, title?: string, premise?: string): {
+function collectBookDramaGaps(
+  outline: string,
+  title?: string,
+  premise?: string,
+  opts?: { titleSellLandingChapter?: number; checkTitleSell?: boolean },
+): {
   missing: string[]
   cliche: string | null
   titleSellReasons: string[]
@@ -78,7 +83,11 @@ function collectBookDramaGaps(outline: string, title?: string, premise?: string)
   const book = assertOutlineBookFields(outline)
   const novelty = assertOutlineAppealNoveltyTags(outline)
   const cliche = detectDefaultFarmRebirthCliché(outline)
-  const titleSell = assertOutlineTitleSellAlignment(outline, title, premise)
+  const checkTitleSell = opts?.checkTitleSell !== false
+  const land = opts?.titleSellLandingChapter ?? 1
+  const titleSell = checkTitleSell
+    ? assertOutlineTitleSellAlignment(outline, title, premise, land)
+    : { ok: true, reasons: [] as string[], hooks: [] as string[] }
   const missing = [
     ...(book.ok ? [] : book.missing),
     ...(novelty.ok ? [] : novelty.missing),
@@ -111,15 +120,19 @@ export async function fillMissingOutlineBookFields(args: {
   missing: string[]
   clicheHint?: string | null
   titleSellHints?: string[]
+  /** 书名卖点补到哪一章（局部重生成=起始章；默认第1章） */
+  titleSellLandingChapter?: number
   billing?: TextBillingContext
   novelGenreSkillKey?: string
 }): Promise<string> {
-  const titleSellReq = buildTitleSellHardRequirement(args.title, args.premise)
+  const land = Math.max(1, Math.floor(Number(args.titleSellLandingChapter) || 1))
+  const titleSellReq = buildTitleSellHardRequirement(args.title, args.premise, land)
   const system = [
     await buildNovelAgentSystem('novel_outline', {
       novelGenreSkillKey: args.novelGenreSkillKey,
     }),
     '任务：只补全全书大纲中缺失的总纲戏剧标签与书名卖点落地，保留原文其余部分。',
+    '补写内容须遵循【梗概】：主线/卖点/代价与梗概同向，禁止另起无关主卖点。',
     '必须输出**完整大纲全文**（在原文基础上插入/补齐标签），不要只输出补丁。',
     '若缺【卖点偏转】【非常规压力源】【能力非常规用法】须补齐；偏转须写「常见预期→本书偏转」，并点出第三轴（如假账/掉包/派系/专利/配方等），禁止空喊「不一样」。',
     args.clicheHint
@@ -127,8 +140,15 @@ export async function fillMissingOutlineBookFields(args: {
       : '',
     args.titleSellHints?.length || titleSellReq
       ? [
-        '若缺书名卖点对齐：必须改写第1章【信息增量】【盼】，并同步总纲【卖点偏转】【能力非常规用法】，写清书名硬钩如何落地。',
-        '书名中的量级/硬钩必须出现在第1章分章标签；禁止只补总纲、禁止推到后文/卷末/终局再规划。',
+        land > 1
+          ? [
+            `若缺书名卖点对齐：先核对第1～${land}章是否已有突出主条；若前序已有则勿改。`,
+            `仅当前序都未突出时，才改写第${land}章【信息增量】【盼】：承接已定稿写本阶段与书名钩相关的增量，禁止从零重开已发生进度，禁止改写第1～${land - 1}章。`,
+          ].join('')
+          : `若缺书名卖点对齐：必须改写第${land}章【信息增量】【盼】，并同步总纲【卖点偏转】【能力非常规用法】，写清书名硬钩如何落地。`,
+        land === 1
+          ? `书名中的量级/硬钩必须出现在第${land}章分章标签；禁止只补总纲、禁止推到更后文/卷末/终局再规划。`
+          : '',
         titleSellReq,
         args.titleSellHints?.length ? `检测失败：${args.titleSellHints.join('；')}` : '',
       ].filter(Boolean).join('\n')
@@ -166,14 +186,17 @@ export async function fillMissingOutlineChapterFields(args: {
   invalid?: string[]
   title?: string
   premise?: string
+  /** 书名卖点落地章；与 chapterNumber 一致时注入卖点合同 */
+  titleSellLandingChapter?: number
   billing?: TextBillingContext
   novelGenreSkillKey?: string
 }): Promise<string> {
   const section = sliceOutlineChapterSection(args.outline, args.chapterNumber)
   const needEmotion = args.chapterNumber >= 1 && args.chapterNumber <= 8
-  const titleSellCh1 =
-    args.chapterNumber === 1
-      ? buildTitleSellHardRequirement(args.title, args.premise)
+  const land = Math.max(1, Math.floor(Number(args.titleSellLandingChapter ?? 1)))
+  const titleSellLand =
+    args.chapterNumber === land
+      ? buildTitleSellHardRequirement(args.title, args.premise, land)
       : ''
   const system = [
     await buildNovelAgentSystem('novel_outline', {
@@ -191,8 +214,11 @@ export async function fillMissingOutlineChapterFields(args: {
         '【爽型】闭集：硬撕|拒签|揭穿假账|示弱钓鱼|当众对赌|借力第三方；须与【爽】动作一致。',
       ].join('\n')
       : '',
-    titleSellCh1
-      ? `第1章须在分章落地书名卖点（勿推到后文）：\n${titleSellCh1}`
+    titleSellLand
+      ? `第${args.chapterNumber}章须在分章落地书名卖点（勿推到后文）：\n${titleSellLand}`
+      : '',
+    args.premise?.trim()
+      ? '补写标签须与【梗概】同向：信息增量/盼展开梗概已立卖点，禁止模板冲突置换梗概机制。'
       : '',
     '不要输出其他章，不要输出全书总纲。',
     NO_THINKING_OUTPUT_RULE,
@@ -239,59 +265,81 @@ export async function ensureOutlineBookDramaFields(args: {
   premise?: string
   billing?: TextBillingContext
   novelGenreSkillKey?: string
+  /**
+   * 书名卖点落地章（默认 1）。
+   * 大纲生成/局部重生成用；写正文请关 checkTitleSell，勿在写章路径纠历史卖点。
+   */
+  titleSellLandingChapter?: number
+  /**
+   * 是否验收书名卖点对齐（默认 true）。
+   * 写正文关：卖点属大纲生成合同，不因历史第1章挂名拦截后续章写作。
+   */
+  checkTitleSell?: boolean
 }): Promise<string> {
+  const land = Math.max(1, Math.floor(Number(args.titleSellLandingChapter) || 1))
+  const checkTitleSell = args.checkTitleSell !== false
   // 章标题与总纲 LLM 补全解耦：避免为改标题整本重写导致长大纲截断、总纲标签全丢
   let outline = normalizeOutlineChapterTitles(args.outline)
-  let gaps = collectBookDramaGaps(outline, args.title, args.premise)
-  if (gaps.ok) return normalizeOutlineChapterTitles(outline)
-  outline = await fillMissingOutlineBookFields({
-    outline,
-    title: args.title,
-    premise: args.premise,
-    missing: gaps.missing,
-    clicheHint: gaps.cliche,
-    titleSellHints: gaps.titleSellReasons,
-    billing: args.billing,
-    novelGenreSkillKey: args.novelGenreSkillKey,
+  let gaps = collectBookDramaGaps(outline, args.title, args.premise, {
+    titleSellLandingChapter: land,
+    checkTitleSell,
   })
-  outline = normalizeOutlineChapterTitles(outline)
-  gaps = collectBookDramaGaps(outline, args.title, args.premise)
   if (!gaps.ok) {
-    const detail = [
-      gaps.missing.join('、'),
-      gaps.cliche || '',
-      ...gaps.titleSellReasons,
-    ].filter(Boolean).join('；')
-    throw new OutlineDramaFieldsError(
-      'outline_book_fields_incomplete',
-      `请先完善小说大纲总纲：缺少 ${detail}`,
-      gaps.missing,
-    )
-  }
-  // 书名卖点补丁常只改【信息增量】，易留下空【主题回响】等；总纲过关后仍须补齐第1章戏剧标签
-  const ch1 = assertOutlineChapterFields(outline, 1)
-  if (!ch1.ok && sliceOutlineChapterSection(outline, 1).trim()) {
-    outline = await fillMissingOutlineChapterFields({
+    outline = await fillMissingOutlineBookFields({
       outline,
-      chapterNumber: 1,
-      missing: ch1.missing,
-      invalid: ch1.invalid,
       title: args.title,
       premise: args.premise,
+      missing: gaps.missing,
+      clicheHint: gaps.cliche,
+      titleSellHints: checkTitleSell ? gaps.titleSellReasons : [],
+      titleSellLandingChapter: land,
       billing: args.billing,
       novelGenreSkillKey: args.novelGenreSkillKey,
     })
     outline = normalizeOutlineChapterTitles(outline)
-    const ch1Again = assertOutlineChapterFields(outline, 1)
-    if (!ch1Again.ok) {
+    gaps = collectBookDramaGaps(outline, args.title, args.premise, {
+      titleSellLandingChapter: land,
+      checkTitleSell,
+    })
+    if (!gaps.ok) {
+      const detail = [
+        gaps.missing.join('、'),
+        gaps.cliche || '',
+        ...(checkTitleSell ? gaps.titleSellReasons : []),
+      ].filter(Boolean).join('；')
+      throw new OutlineDramaFieldsError(
+        'outline_book_fields_incomplete',
+        `请先完善小说大纲总纲：缺少 ${detail}`,
+        gaps.missing,
+      )
+    }
+  }
+  // 大纲生成路径：总纲过关后补齐落地章戏剧标签（写正文由 ensureOutlineChapterDramaFields 管本章）
+  if (!checkTitleSell) return outline
+  const landCheck = assertOutlineChapterFields(outline, land)
+  if (!landCheck.ok && sliceOutlineChapterSection(outline, land).trim()) {
+    outline = await fillMissingOutlineChapterFields({
+      outline,
+      chapterNumber: land,
+      missing: landCheck.missing,
+      invalid: landCheck.invalid,
+      title: args.title,
+      premise: args.premise,
+      titleSellLandingChapter: land,
+      billing: args.billing,
+      novelGenreSkillKey: args.novelGenreSkillKey,
+    })
+    outline = normalizeOutlineChapterTitles(outline)
+    const landAgain = assertOutlineChapterFields(outline, land)
+    if (!landAgain.ok) {
       throw new OutlineDramaFieldsError(
         'outline_chapter_fields_incomplete',
-        `请先完善小说大纲第1章分章概要：缺少或须改正 ${[
-          ...ch1Again.missing,
-          ...ch1Again.invalid,
+        `请先完善小说大纲第${land}章分章概要：缺少或须改正 ${[
+          ...landAgain.missing,
+          ...landAgain.invalid,
         ].join('、')}`,
-        ch1Again.missing,
-        ch1Again.invalid,
+        landAgain.missing,
+        landAgain.invalid,
       )
     }
   }
@@ -392,12 +440,14 @@ export async function prepareOutlineDramaForChapterWrite(args: {
     )
   }
 
+  // 写正文：只补总纲结构标签 + 本章戏剧字段；书名卖点属大纲生成合同，此处不验收、不回改历史章
   outline = await ensureOutlineBookDramaFields({
     outline,
     title: args.title,
     premise: args.meta.premise,
     billing: args.billing,
     novelGenreSkillKey: resolveNovelGenreSkillKey(args.meta),
+    checkTitleSell: false,
   })
   const ensured = await ensureOutlineChapterDramaFields({
     outline,

@@ -22,7 +22,10 @@ import {
 } from '../../common/novel/novel-continuity-state.js'
 import type { NovelMetadata } from '../../common/novel/novel-meta.js'
 import { ensureNovelMemory } from './novel-memory/index.js'
-import { buildChapter1WorldIntroBlock } from '../../common/novel/novel-worldbuilding.js'
+import {
+  buildChapter1WorldIntroBlock,
+  buildOutlinePowerExpressionContract,
+} from '../../common/novel/novel-worldbuilding.js'
 import {
   buildCausalOriginBlock,
   isCausalChainEnabled,
@@ -370,13 +373,15 @@ export async function buildNovelWriteContext(args: {
     })
   }
 
+  // 第1章：完整世界观展开；第2章起仍注入力量表述合同（否则模型易默认写成「X层」）
+  const outlineForWorld = bookOutline || meta.outline
   const worldbuildingBlock = chapterNumber === 1
     ? buildChapter1WorldIntroBlock({
-      outline: bookOutline || meta.outline,
+      outline: outlineForWorld,
       dramaId,
       genre: meta.novel_genre,
     })
-    : ''
+    : buildOutlinePowerExpressionContract(outlineForWorld, meta.novel_genre)
 
   const prevSnap = chapterNumber >= 2
     ? await loadPrevChapterEndSnapshot(dramaId, chapterNumber)
