@@ -79,7 +79,7 @@ deploy/            Docker Compose + nginx (console + API)
 workbench-data/      SQLite DB (default) + static media under workbench-data/static/
                      + docs screenshots under workbench-data/images/
 agent-skills/      Agent SKILL.md playbooks (uploadable in Settings)
-desktop/           Optional Electron shell (hosted console only)
+desktop/           Optional Electron app (local SQLite + remote URL)
 ```
 
 ---
@@ -122,9 +122,9 @@ Job Nhà văn số / Đạo diễn số chạy trên server sau khi client ngắ
 
 ---
 
-## Shell desktop (tùy chọn)
+## Ứng dụng desktop (tùy chọn)
 
-Gói [`desktop/`](./desktop/) là lớp bọc Electron mỏng cho console được host. Không đóng gói API cục bộ. Xem [desktop/README.md](./desktop/README.md).
+[`desktop/`](./desktop/) hỗ trợ **cục bộ (Node + SQLite)** và **URL từ xa**. DB/UI cục bộ không dùng chung với web `npm run dev`. Xem [desktop/README.md](./desktop/README.md).
 
 ---
 

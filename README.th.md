@@ -79,7 +79,7 @@ deploy/            Docker Compose + nginx (console + API)
 workbench-data/      SQLite DB (default) + static media under workbench-data/static/
                      + docs screenshots under workbench-data/images/
 agent-skills/      Agent SKILL.md playbooks (uploadable in Settings)
-desktop/           Optional Electron shell (hosted console only)
+desktop/           Optional Electron app (local SQLite + remote URL)
 ```
 
 ---
@@ -124,7 +124,7 @@ desktop/           Optional Electron shell (hosted console only)
 
 ## Desktop shell (ทางเลือก)
 
-แพ็กเกจ [`desktop/`](./desktop/) เป็น Electron wrapper บางๆ สำหรับคอนโซลที่โฮสต์ ไม่ได้รวม API ในเครื่อง ดู [desktop/README.md](./desktop/README.md)
+[`desktop/`](./desktop/) รองรับโหมด **โลคอล (Node + SQLite)** และ **รีโมต URL** — ฐานข้อมูล/UI โลคอลไม่ใช่ชุดเดียวกับเว็บ `npm run dev` ดู [desktop/README.md](./desktop/README.md)
 
 ---
 

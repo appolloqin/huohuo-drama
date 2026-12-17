@@ -79,7 +79,7 @@ deploy/            Docker Compose + nginx（控制台 + API）
 workbench-data/      SQLite 資料庫（預設）+ 靜態資源 workbench-data/static/
                      + 文件截圖 workbench-data/images/
 agent-skills/      Agent SKILL.md 技能包（可在設定頁上傳）
-desktop/           可選 Electron 殼（僅開啟線上控制台）
+desktop/           可選 Electron 桌面端（本地 SQLite 執行時 + 遠端 URL）
 ```
 
 ---
@@ -122,9 +122,16 @@ desktop/           可選 Electron 殼（僅開啟線上控制台）
 
 ---
 
-## 桌面殼（可選）
+## 桌面端（可選）
 
-[`desktop/`](./desktop/) 為輕量 Electron 包裝，開啟託管控制台，**不包含**本地 API。詳見 [desktop/README.md](./desktop/README.md)。
+[`desktop/`](./desktop/) Electron 應用支援兩種模式：
+
+| 模式 | 說明 |
+|------|------|
+| **本地（預設）** | 內嵌 Node 跑編譯後的 `workbench-server` + 靜態工作台；SQLite 在使用者目錄，**不是**網頁 `npm run dev` 用的倉庫 `workbench-data/` |
+| **遠端** | 開啟設定的控制台 URL（不啟本地 API） |
+
+因此桌面本地模式與瀏覽器工作台常見**專案/帳號/介面版本不一致**。資料路徑與說明見 [desktop/README.md](./desktop/README.md)。
 
 ---
 

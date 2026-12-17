@@ -79,7 +79,7 @@ deploy/            Docker Compose + nginx (console + API)
 workbench-data/      SQLite DB (default) + static media under workbench-data/static/
                      + docs screenshots under workbench-data/images/
 agent-skills/      Agent SKILL.md playbooks (uploadable in Settings)
-desktop/           Optional Electron shell (hosted console only)
+desktop/           Optional Electron app (local SQLite runtime + remote URL)
 ```
 
 ---
@@ -122,9 +122,16 @@ Digital writer / director jobs run on the server after the client disconnects. R
 
 ---
 
-## Desktop shell (optional)
+## Desktop app (optional)
 
-The [`desktop/`](./desktop/) package is a thin Electron wrapper for the hosted console. It does not bundle the local API. See [desktop/README.md](./desktop/README.md).
+The [`desktop/`](./desktop/) Electron app supports two modes:
+
+| Mode | What you get |
+|------|----------------|
+| **Local (default)** | Bundled Node runs compiled `workbench-server` + static workbench; **its own SQLite** under the OS userData folder — not the repo `workbench-data/` used by `npm run dev` |
+| **Remote** | Opens a configured console URL (no local API process) |
+
+So the desktop local view and the browser workbench often show **different projects/accounts/UI builds**. Details, default `admin` login, and data paths: [desktop/README.md](./desktop/README.md).
 
 ---
 

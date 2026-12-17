@@ -79,7 +79,7 @@ deploy/            Docker Compose + nginx（コンソール + API）
 workbench-data/      SQLite DB（デフォルト）+ 静的メディア workbench-data/static/
                      + ドキュメント用スクリーンショット workbench-data/images/
 agent-skills/      Agent SKILL.md プレイブック（設定でアップロード可能）
-desktop/           オプション Electron シェル（ホスト型コンソールのみ）
+desktop/           オプション Electron アプリ（ローカル SQLite + リモート URL）
 ```
 
 ---
@@ -124,7 +124,7 @@ desktop/           オプション Electron シェル（ホスト型コンソー
 
 ## デスクトップシェル（オプション）
 
-[`desktop/`](./desktop/) パッケージは、ホスト型コンソール用の薄い Electron ラッパーです。ローカル API は同梱しません。詳細は [desktop/README.md](./desktop/README.md) を参照。
+[`desktop/`](./desktop/) は **ローカル（同梱 Node + SQLite）** と **リモート URL** の二モードです。ローカルの DB／画面は `npm run dev` の Web 作業台と共有しません。詳細は [desktop/README.md](./desktop/README.md)。
 
 ---
 

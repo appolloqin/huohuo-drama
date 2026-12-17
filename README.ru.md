@@ -79,7 +79,7 @@ deploy/            Docker Compose + nginx (консоль + API)
 workbench-data/      SQLite DB (по умолчанию) + static media under workbench-data/static/
                      + docs screenshots under workbench-data/images/
 agent-skills/      Agent SKILL.md playbooks (uploadable in Settings)
-desktop/           Optional Electron shell (hosted console only)
+desktop/           Optional Electron app (local SQLite + remote URL)
 ```
 
 ---
@@ -124,7 +124,7 @@ desktop/           Optional Electron shell (hosted console only)
 
 ## Десктопная оболочка (опционально)
 
-Пакет [`desktop/`](./desktop/) — тонкая Electron-обёртка для размещённой консоли. Локальный API не включается. См. [desktop/README.md](./desktop/README.md).
+[`desktop/`](./desktop/) поддерживает **локальный режим (Node + SQLite)** и **удалённый URL**. Локальная БД/UI не совпадают с веб-`npm run dev`. См. [desktop/README.md](./desktop/README.md).
 
 ---
 
