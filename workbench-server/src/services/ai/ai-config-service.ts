@@ -10,6 +10,7 @@ import { parseTextBillingPayload, toServiceConfigApiShape } from '../../routes/a
 import { getHuohuoPresetPolicy, saveHuohuoPresetPolicy } from './huohuo-preset-policy.js'
 import { parsePresetEnabledFlag, presetRowEnabled } from './huohuo-preset-enable.js'
 import { DEFAULT_CATALOG_PRESET_KEY, getUserDefaultCatalogConfigId } from './user-ai-config-resolve.js'
+import { resolveUpdatedApiKey } from './ai-config-api-key.js'
 
 export { getHuohuoPresetPolicy, saveHuohuoPresetPolicy }
 
@@ -611,7 +612,8 @@ export async function savePresetOverrides(items: Array<Record<string, unknown>>)
     const serviceType = String(item.service_type || presetKey).trim()
     const provider = String(item.provider || '').trim()
     const baseUrl = String(item.base_url || '').trim()
-    const apiKey = typeof item.api_key === 'string' ? item.api_key.trim() : ''
+    const existingPreset = await aiPresetConfigsRepo.findPresetByKey(presetKey)
+    const apiKey = resolveUpdatedApiKey(item.api_key, existingPreset?.apiKey)
     const model = String(item.model || '').trim()
     const label = String(item.label || '').trim() || presetKey
     const priority = Number(item.priority ?? 0)
@@ -663,7 +665,10 @@ export async function updateServiceConfig(id: number, body: Record<string, unkno
   if ('provider' in body) updates.provider = body.provider
   if ('name' in body) updates.name = body.name
   if ('base_url' in body) updates.baseUrl = body.base_url
-  if ('api_key' in body) updates.apiKey = body.api_key
+  if ('api_key' in body) {
+    const apiKey = resolveUpdatedApiKey(body.api_key, null)
+    if (apiKey) updates.apiKey = apiKey
+  }
   if ('model' in body) updates.model = JSON.stringify(body.model)
   if ('priority' in body) updates.priority = body.priority
   if ('is_active' in body) updates.isActive = body.is_active
