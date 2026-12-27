@@ -38,6 +38,7 @@ import {
   checkAndSaveChapterContinuity,
   runNovelChapterDegradedTail,
 } from '../../services/novel/novel-chapter-pipeline.js'
+import { manualHumanizeNovelChapter } from '../../services/novel/novel-chapter-manual-humanize.js'
 import { runChapterCraftContinueHook } from '../../services/novel/novel-chapter-craft-hook.js'
 import { isContinuityRewriteAbortError } from '../../services/novel/novel-continuity-errors.js'
 import {
@@ -554,6 +555,52 @@ app.get('/dramas/:id/continuity', async (c) => {
   return success(c, await getNovelContinuitySummary(id))
 })
 
+// POST /novel/chapters/:id/humanize — 手动去 AI 味（只改文风，写回正文）
+app.post('/chapters/:id/humanize', async (c) => {
+  const user = getAuthUser(c)
+  try {
+    await assertUserCanGenerate(user.id, user.role)
+  } catch (err: any) {
+    return badRequest(c, err.message)
+  }
+  const id = Number(c.req.param('id'))
+  const pack = await episodeAndDramaForUser(id, user.id)
+  if (!pack || !isNovelProject(pack.drama)) return notFound(c, '章节不存在')
+
+  const episode = hydrateEpisodeRow(pack.episode)
+  const body = await c.req.json().catch(() => ({}))
+  // 以用户当前编辑器里的正文为准（手动去 AI 味会在 manualHumanizeNovelChapter 内归一到标准阅读排版）
+  const fromBody = typeof body.text === 'string' ? body.text : ''
+  // 小说正文落盘在 novel-memory，DB episodes.content 可能为空；不能回退到 script_content（写作说明）
+  const stored = episode.content || ''
+  const prose = fromBody.trim() ? fromBody : stored.trim() ? stored : ''
+  if (!prose.trim()) return badRequest(c, '去 AI 味需要本章已有正文')
+
+  const { text: chapterOutline } = resolveChapterOutline(pack)
+  logTaskStart('Novel', 'manual-humanize', { chapterId: id, chars: prose.length })
+  try {
+    const out = await manualHumanizeNovelChapter({
+      dramaId: pack.drama.id,
+      episodeId: id,
+      chapterNumber: episode.episodeNumber,
+      dramaMetadata: pack.drama.metadata,
+      episodeMetadata: episode.metadata,
+      chapterOutline,
+      text: prose,
+      billing: novelTextBilling(user, '小说章节去AI味', id),
+    })
+    logTaskSuccess('Novel', 'manual-humanize', {
+      chapterId: id,
+      attempts: out.humanize_attempts,
+      probability: out.ai_detection?.probability,
+    })
+    return success(c, out)
+  } catch (err: any) {
+    logTaskError('Novel', 'manual-humanize', { chapterId: id, error: err?.message })
+    return badRequest(c, err?.message || '去 AI 味失败')
+  }
+})
+
 // POST /novel/chapters/:id/continuity/check — 一致性审校（不写正文）
 app.post('/chapters/:id/continuity/check', async (c) => {
   const user = getAuthUser(c)
@@ -992,9 +1039,10 @@ app.post('/chapters/:id/detect-ai', async (c) => {
   const pack = await episodeAndDramaForUser(id, user.id)
   if (!pack || !isNovelProject(pack.drama)) return notFound(c, '章节不存在')
 
+  const episode = hydrateEpisodeRow(pack.episode)
   const body = await c.req.json().catch(() => ({}))
   const fromBody = typeof body.text === 'string' ? body.text.trim() : ''
-  const content = fromBody || (pack.episode.content || '').trim()
+  const content = fromBody || (episode.content || '').trim()
   if (!content) return badRequest(c, '章节正文为空，无法检测')
 
   logTaskStart('Novel', 'detect-ai', { chapterId: id, charCount: content.length })

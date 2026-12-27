@@ -14,6 +14,11 @@ import { extractRawFeatures } from './ai-detect-features.js'
 import { loadCalibProfile, pplLineScore, pplToZ, SEED_PPL_TRACK } from './ai-detect-calibration.js'
 import { fuseEvidence, type FusionResult, type RefLineInput } from './ai-detect-fusion.js'
 import { charWindows, windowText, buildFusedSegments, countHighBandSegments, bandFromAigc, type AiDetectSegment, type AiDetectSamplingWindow } from './ai-detect-segments.js'
+import {
+  buildPlatformWindowReport,
+  splitPlatformWindows,
+  type PlatformWindowReport,
+} from '../../common/novel/ai-detect-window.js'
 import { fingerprintEvidence } from './ai-detect-model-fingerprint.js'
 import { maybeAdversarialPass, type PerturbOutcome } from './ai-detect-perturbation.js'
 import { lookupRunCache, recordRun } from './ai-detect-store.js'
@@ -215,6 +220,21 @@ export async function runAiDetect(text: string, options: RunAiDetectOptions = {}
   }
   const highBandCount = countHighBandSegments(segs)
 
+  // —— 平台窗口模拟（约 240 字句末窗 + conf>0.50 判疑似 + 原始字符加权）——
+  // 与外部平台实测口径对齐，但 conf 由站内融合逐窗打分，仍是启发式、非官方分。
+  const platformWindows = splitPlatformWindows(trimmed)
+  const platformWindow: PlatformWindowReport | undefined = platformWindows.length
+    ? buildPlatformWindowReport(platformWindows, (w) => {
+      const f = fuseEvidence({
+        raws: extractRawFeatures(w.flat_text || w.text), genre,
+        table: calib.tableFor(genre), weights: calib.weightsFor(genre),
+        ref: refLine, sameFamily, statsSub: calib.statsSub,
+        fpSim: fp?.sim ?? null, perturbStab: perturb?.stability ?? null,
+      })
+      return f.probability / 100
+    })
+    : undefined
+
   // —— finalize（兼容旧形状 + 新字段）——
   const result = finalizeFusionResult({
     fusion, segs, highBandCount, raws, trimmed, genre, calib,
@@ -222,6 +242,7 @@ export async function runAiDetect(text: string, options: RunAiDetectOptions = {}
     windowResults, callsUsed,
     fpSim: fp?.sim ?? null, fpModel: fp?.model, perturb,
     firstFailure, options, started, charCount, scoredChars, analyzedTokens, repPpl, repMeanLogprob, repModel,
+    platformWindow,
   })
 
   if (!options.skipCacheStore) {
@@ -319,6 +340,7 @@ interface FinalizeArgs {
   repPpl?: number
   repMeanLogprob?: number
   repModel: string
+  platformWindow?: PlatformWindowReport
 }
 function finalizeFusionResult(args: FinalizeArgs): AiDetectionResult {
   const { fusion, segs, highBandCount, raws, trimmed, genre, calib, refLine, sameFamily } = args
@@ -365,6 +387,7 @@ function finalizeFusionResult(args: FinalizeArgs): AiDetectionResult {
     content_hash: hashNovelContent(trimmed),
     detected_at: new Date().toISOString(),
     segments: segs,
+    platform_window: args.platformWindow,
     high_band_count: highBandCount,
     sampling: {
       windows: args.windowResults.map((w) => ({

@@ -1,6 +1,8 @@
 import crypto from 'crypto'
 import { countNovelChars } from '../../common/novel/novel-char-limit.js'
 import { NOVEL_AI_TRANSITION_TELLS } from '../../common/novel/novel-ai-tells.js'
+import { scanAiLexicon } from '../../common/novel/ai-lexicon.js'
+import type { PlatformWindowReport } from '../../common/novel/ai-detect-window.js'
 import { aiScoreFromZ, DEFAULT_PERCENTILE_TABLES } from './ai-detect-calibration.js'
 
 export type AiDetectionSignal = {
@@ -17,6 +19,7 @@ export type AiDetectionSuggestionKind =
   | 'colloquial'
   | 'punctuation'
   | 'lexical'
+  | 'ai_lexicon'
   | 'perplexity'
 
 export type AiDetectionSuggestion = {
@@ -73,6 +76,8 @@ export type AiDetectionResult = {
   suggestions?: AiDetectionSuggestion[]
   /** 朱雀式分段报告（本站启发式，非朱雀官方分） */
   segments?: import('./ai-detect-segments.js').AiDetectSegment[]
+  /** 平台窗口模拟：约 240 字句末窗口 + conf>0.50 判疑似 + 原始字符加权 ai_score（站内启发式） */
+  platform_window?: PlatformWindowReport
   sampling?: {
     windows: import('./ai-detect-segments.js').AiDetectSamplingWindow[]
   }
@@ -522,6 +527,26 @@ function findLexicalSuggestion(text: string, signalVal: number): AiDetectionSugg
   })
 }
 
+/** AI 高频词 Tier-1（旁白命中即处理）：按词定位，最多 4 条 */
+function findAiLexiconSuggestions(text: string): AiDetectionSuggestion[] {
+  const scan = scanAiLexicon(text, { narrationOnly: true })
+  const tier1 = scan.summary.filter((w) => w.tier === 1).slice(0, 4)
+  if (!tier1.length) return []
+  const firstIndex = new Map<string, number>()
+  for (const h of scan.hits) {
+    if (h.tier === 1 && !firstIndex.has(h.word)) firstIndex.set(h.word, h.index)
+  }
+  return tier1.map((w) => {
+    const at = firstIndex.get(w.word) ?? 0
+    return buildSuggestion(text, at, at + w.word.length, {
+      kind: 'ai_lexicon',
+      signal_key: 'ai_lexicon_tier1',
+      count: w.count,
+      match_text: w.word,
+    })
+  })
+}
+
 function findPerplexitySuggestions(
   text: string,
   opts: { perplexity?: number; probability?: number; sampledCharCount?: number },
@@ -593,6 +618,8 @@ export function buildAiDetectionSuggestions(
 
   const lexical = findLexicalSuggestion(trimmed, signalScore(signals, 'lexical_pattern'))
   if (lexical) items.push(lexical)
+
+  items.push(...findAiLexiconSuggestions(trimmed))
 
   items.push(...findPerplexitySuggestions(trimmed, opts || {}))
 

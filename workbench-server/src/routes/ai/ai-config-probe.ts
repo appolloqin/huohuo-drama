@@ -2,6 +2,7 @@
  * AI 厂商连通性探测请求构造
  */
 import { joinProviderUrl } from '../../services/ai/adapters/url.js'
+import { ZHUQUE_PROVIDER, resolveZhuqueClassifyUrl } from '../../services/ai/zhuque-url.js'
 import { logTaskError, logTaskProgress, logTaskSuccess, redactUrl } from '../../common/task/task-logger.js'
 
 export type ConnectivityProbeSpec = {
@@ -52,6 +53,16 @@ export function buildProviderProbeSpec(
   apiKey?: string,
 ): ConnectivityProbeSpec {
   const p = provider.toLowerCase()
+  const looksZhuqueUrl = /\/classify$/i.test((baseUrl || '').trim().replace(/\/+$/, ''))
+    || /\/providers\/zhuque-text(\/|$)/i.test(baseUrl || '')
+  if (p === ZHUQUE_PROVIDER || serviceType === 'detect' || looksZhuqueUrl) {
+    return {
+      method: 'POST',
+      url: resolveZhuqueClassifyUrl(baseUrl, model),
+      headers: bearerAuthHeaders(apiKey, true),
+      body: { text: 'hello world', is_merge: true },
+    }
+  }
   const COMFY_PROVIDERS = new Set([
     'comfyui', 'comfyui-t2i', 'comfyui-i2i', 'comfyui-t2v', 'comfyui-i2v',
   ])
@@ -316,6 +327,24 @@ export async function runProviderConnectivityProbe(input: {
     url: probeUrl,
   })
 
+  const isZhuqueProbe = String(input.provider || '').toLowerCase() === ZHUQUE_PROVIDER
+    || input.service_type === 'detect'
+    || /\/classify$/i.test(String(input.base_url || '').trim().replace(/\/+$/, ''))
+    || /\/providers\/zhuque-text(\/|$)/i.test(String(input.base_url || ''))
+  if (isZhuqueProbe && !String(input.api_key || '').trim()) {
+    logTaskError('AIConfig', 'probe-zhuque-missing-key', { url: probeUrl })
+    return {
+      ok: false,
+      reachable: false,
+      status: 'NO_KEY',
+      status_text: '',
+      method: probe.method,
+      url: probeUrl,
+      message: '请先填写 API Key（EdgeOne Makers 控制台创建的 Models Key）再测试连通性',
+      response_preview: '',
+    }
+  }
+
   try {
     let resp = await fetch(probe.url, {
       method: probe.method,
@@ -323,6 +352,44 @@ export async function runProviderConnectivityProbe(input: {
       body: probe.body ? JSON.stringify(probe.body) : undefined,
     })
     let text = await resp.text()
+
+    if (isZhuqueProbe) {
+      let parsed: any = null
+      try {
+        parsed = text ? JSON.parse(text) : null
+      } catch {
+        parsed = null
+      }
+      const success = resp.ok && parsed && parsed.status === 'success'
+      let message: string
+      if (success) {
+        const segs = Array.isArray(parsed.segment_labels) ? parsed.segment_labels.length : 0
+        const tokens = parsed.makers_models_usage?.total_tokens ?? parsed.usage?.total_tokens
+        message = `朱雀检测接口连通成功：返回 ${segs} 个分段${tokens != null ? `，用量 ${tokens} tokens` : ''}`
+      } else if (!resp.ok) {
+        const errMsg = parsed?.msg || parsed?.message || parsed?.error?.message || text.trim().slice(0, 160)
+        message = `朱雀检测接口返回 HTTP ${resp.status}${errMsg ? `：${errMsg}` : ''}`
+      } else {
+        const errMsg = parsed?.msg || parsed?.message || '响应 status 不是 success'
+        message = `朱雀检测接口响应异常：${errMsg}`
+      }
+      if (success) {
+        logTaskSuccess('AIConfig', 'probe-done', { provider: 'zhuque', status: resp.status, url: probeUrl })
+      } else {
+        logTaskError('AIConfig', 'probe-zhuque-failed', { status: resp.status, url: probeUrl })
+      }
+      return {
+        ok: !!success,
+        reachable: !!success,
+        status: resp.status,
+        status_text: resp.statusText,
+        method: probe.method,
+        url: probeUrl,
+        message,
+        response_preview: text.slice(0, 240),
+      }
+    }
+
     let reachable = probeHttpStatusLooksReachable(resp.status)
     let probeNote: string | undefined
 

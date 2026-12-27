@@ -177,6 +177,9 @@
           <button class="btn btn-primary" :disabled="chapterBusy || !canGenerate" @click="enqueueFullGeneration">
             {{ generating ? tm.novel.generating : tm.novel.generateFull }}
           </button>
+          <button class="btn" :disabled="chapterBusy || !canGenerate || !chapterBody.trim()" @click="enqueueChapterHumanize">
+            {{ humanizing ? tm.novel.humanizingChapter : tm.novel.humanizeChapter }}
+          </button>
         </div>
         <div v-if="continuityCheck" class="side-block continuity-check-block" :class="{ 'is-failed': !continuityCheck.passed }">
           <div class="field-label-row">
@@ -399,6 +402,13 @@
           </p>
           <p v-if="aiDetectionResult.method" class="ai-detect-method">
             {{ aiDetectionMethodLabel(aiDetectionResult.method) }}
+          </p>
+          <p v-if="aiDetectionResult.platform_window" class="ai-detect-method">
+            {{ tx(tm.novel.aiDetectPlatformWindow, {
+              window: aiDetectionResult.platform_window.window_chars || 240,
+              ai: aiDetectionResult.platform_window.ai_score,
+              human: aiDetectionResult.platform_window.human_score ?? Math.round((100 - aiDetectionResult.platform_window.ai_score) * 100) / 100,
+            }) }}
           </p>
           <p
             v-if="aiDetectionResult.humanize_attempts != null || aiDetectionResult.humanize_warning"
@@ -658,7 +668,8 @@ const saving = ref(false)
 const continuing = ref(false)
 const generating = ref(false)
 const rewriting = ref(false)
-const chapterBusy = computed(() => continuing.value || generating.value || rewriting.value || reviewRunning.value)
+const humanizing = ref(false)
+const chapterBusy = computed(() => continuing.value || generating.value || rewriting.value || humanizing.value || reviewRunning.value)
 const targetChapterChars = ref(3000)
 const continueSegmentChars = ref(800)
 const contextChars = ref(4000)
@@ -1035,6 +1046,8 @@ function aiSuggestionAdvice(item) {
       return n.aiDetectAdvicePunctuation
     case 'lexical':
       return n.aiDetectAdviceLexical
+    case 'ai_lexicon':
+      return tx(n.aiDetectAdviceAiLexicon, { word: item.match_text || '', count })
     case 'perplexity': {
       const parts = []
       const isHead = (item.char_start ?? 0) <= 4
@@ -1060,6 +1073,7 @@ function aiSignalLabel(key) {
     phrase_repetition: tm.value.novel.aiDetectSignalPhraseRepetition,
     punctuation_rhythm: tm.value.novel.aiDetectSignalPunctuationRhythm,
     colloquial_markers: tm.value.novel.aiDetectSignalColloquialMarkers,
+    ai_lexicon_tier1: tm.value.novel.aiDetectSignalAiLexicon,
     perplexity: tm.value.novel.aiDetectPerplexity,
     mean_logprob: tm.value.novel.aiDetectMeanLogprob,
   }
@@ -1639,6 +1653,35 @@ async function enqueueAiRewrite() {
     toast.error(e.message)
   } finally {
     rewriting.value = false
+    streamWaiting.value = false
+    streamStatusText.value = ''
+  }
+}
+
+async function enqueueChapterHumanize() {
+  if (!guardGenerate()) return
+  if (!activeChapter.value?.id) return
+  if (!chapterBody.value.trim()) {
+    toast.error(tm.value.novel.humanizeNeedContent)
+    return
+  }
+  const bodyBackup = chapterBody.value
+  try {
+    humanizing.value = true
+    streamWaiting.value = true
+    streamStatusText.value = tm.value.novel.humanizingChapter
+    const res = await novelAPI.humanizeChapter(activeChapter.value.id, {
+      text: chapterBody.value,
+    })
+    const next = stripNovelChangeRecord(res.content || '')
+    if (next) chapterBody.value = next
+    notifyAiHumanize(res.ai_detection, { clearIfMissing: true })
+    toast.success(tm.value.novel.toastHumanizeDone)
+  } catch (e) {
+    chapterBody.value = bodyBackup
+    toast.error(e.message)
+  } finally {
+    humanizing.value = false
     streamWaiting.value = false
     streamStatusText.value = ''
   }

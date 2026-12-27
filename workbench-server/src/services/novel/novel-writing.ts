@@ -32,6 +32,7 @@ import {
   premiseForOutlinePrompt,
   buildOutlineWorldHardRequirement,
 } from '../../agents/novel-defaults.js'
+import { loadAgentSkills } from '../../agents/skills.js'
 import { buildNovelAgentSystem, buildNovelAgentSystemForDrama, novelAgentCompletionOptions } from './novel-agent-prompt.js'
 import { resolveSkillKeyFromGenreValue } from '../../common/novel/novel-genre-registry.js'
 import { polishNovelChapterProse, chapterLengthTokenBudget } from './novel-prose-polish.js'
@@ -1228,6 +1229,7 @@ export async function buildContinueNovelMessages(args: {
       ? '**本章仅依据「本章大纲」+「前序已写章节」**；勿从全书大纲其他章套用未写成的人名或事件。**禁止章缝回放**：勿重演上章末已完成的公开高潮；开篇不得早于上章末已发生事实。**不考虑下章**；写到本章大纲硬止点即停。'
       : '',
     craftFixInstruction?.trim() ? '\n' + craftFixInstruction.trim() : '',
+    loadAgentSkills('novel_chapter_writer', { skillKey: resolveNovelGenreSkillKey(meta) }),
   ].filter(Boolean).join('\n')
 
   let anchorBlock = ''
@@ -1560,6 +1562,7 @@ export async function buildGenerateNovelChapterMessages(args: {
           '**第1章节奏**：无独立世界观注入块时，**勿编造修炼境界/门派体系**。',
           '前 1/3 篇幅服从【写作说明】中的比例/节奏要求；若无比例句，则开篇须落实【本章大纲】前半拍点，禁止开篇直接铺开大纲未写到的完成态高潮。',
         ].join('\n'),
+    loadAgentSkills('novel_chapter_writer', { skillKey: resolveNovelGenreSkillKey(meta) }),
   ].filter(Boolean).join('\n')
 
   const chapterOutlineBlock = formatChapterOutlineBlock(chapterOutline, chapterNumber)

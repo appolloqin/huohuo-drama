@@ -17,6 +17,13 @@ import { requireAdmin } from '../../middleware/auth.js'
 import * as aiDetectRetrain from '../../services/ai/ai-detect-retrain.js'
 import { rebuildFingerprintProfile } from '../../services/ai/ai-detect-model-fingerprint.js'
 import * as aiDetectStore from '../../services/ai/ai-detect-store.js'
+import {
+  detectTextFileWithZhuque,
+  detectTextWithZhuque,
+  resolveZhuqueConfig,
+} from '../../services/ai/ai-detect-zhuque.js'
+import { runZhuqueGuidedHumanize } from '../../services/novel/novel-chapter-ai-humanize-hook.js'
+import { countNovelChars } from '../../common/novel/novel-char-limit.js'
 import { now } from '../../common/http/response.js'
 
 const app = new Hono()
@@ -98,6 +105,75 @@ async function handleUpload(
   }
 }
 
+// ── 腾讯朱雀官方检测（经 EdgeOne Makers 网关）────────────────
+
+// GET /ai-detect/zhuque/status — 是否已在「设置 → AI 服务 → 检测模型」配置朱雀检测
+app.get('/zhuque/status', async (c) => {
+  const resolved = await resolveZhuqueConfig()
+  return success(c, {
+    configured: resolved.configured,
+    message: resolved.configured ? '' : resolved.reason,
+  })
+})
+
+// POST /ai-detect/zhuque — 朱雀官方文本检测报告
+app.post('/zhuque', async (c) => {
+  const user = getAuthUser(c)
+  try {
+    await assertUserCanGenerate(user.id, user.role)
+  } catch (err: any) {
+    return badRequest(c, err.message)
+  }
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>
+  const text = typeof body.text === 'string' ? body.text : ''
+  if (!text.trim()) return badRequest(c, '请输入待检测文本')
+  const isMerge = body.is_merge === true || body.is_merge === 'true'
+
+  logTaskStart('AiDetect', 'zhuque', { userId: user.id, chars: text.length })
+  try {
+    const result = await detectTextWithZhuque(text, { isMerge })
+    logTaskSuccess('AiDetect', 'zhuque', {
+      risk: result.ratio_confidence,
+      segments: result.segment_count,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    logTaskError('AiDetect', 'zhuque', { error: err?.message })
+    return badRequest(c, err?.message || '朱雀检测失败')
+  }
+})
+
+// POST /ai-detect/zhuque/file — 文件提取正文后送朱雀检测
+app.post('/zhuque/file', async (c) => {
+  const user = getAuthUser(c)
+  try {
+    await assertUserCanGenerate(user.id, user.role)
+  } catch (err: any) {
+    return badRequest(c, err.message)
+  }
+  const body = await c.req.parseBody()
+  const file = body['file']
+  if (!file || !(file instanceof File)) return badRequest(c, '请上传文件')
+  const isMergeRaw = body['is_merge']
+  const isMerge = isMergeRaw === 'true'
+
+  logTaskStart('AiDetect', 'zhuque_file', { userId: user.id, name: file.name, size: file.size })
+  try {
+    const buffer = await file.arrayBuffer()
+    const relative = await saveUploadedFile(buffer, 'ai-detect-uploads', file.name)
+    const absPath = resolveUploadedPath(relative)
+    const result = await detectTextFileWithZhuque(absPath, file.name, { isMerge })
+    logTaskSuccess('AiDetect', 'zhuque_file', {
+      risk: result.ratio_confidence,
+      source: result.source_name,
+    })
+    return success(c, result)
+  } catch (err: any) {
+    logTaskError('AiDetect', 'zhuque_file', { error: err?.message })
+    return badRequest(c, err?.message || '朱雀检测失败')
+  }
+})
+
 // POST /ai-detect/file — 长文本文件
 app.post('/file', c => handleUpload(c, 'file'))
 
@@ -119,9 +195,53 @@ app.post('/humanize', async (c) => {
   const body = await c.req.json().catch(() => ({}))
   const text = typeof body.text === 'string' ? body.text : ''
   const detection = (body.detection || null) as HumanizeDetectionHint | null
+  const useZhuque = body.provider === 'zhuque' || body.use_zhuque === true
 
-  logTaskStart('AiDetect', 'humanize', { userId: user.id, chars: text.length })
+  logTaskStart('AiDetect', 'humanize', { userId: user.id, chars: text.length, provider: useZhuque ? 'zhuque' : 'local' })
   try {
+    if (useZhuque) {
+      const out = await runZhuqueGuidedHumanize({
+        text,
+        billing: {
+          userId: user.id,
+          role: user.role,
+          reason: '去AI味改写',
+          resourceType: 'ai_dehumanizer',
+        },
+        maxAttempts: 3,
+        logModule: 'AiDetect',
+        billingReasonPrefix: 'AI检测页去AI味',
+      })
+      if (!out.configured) {
+        return badRequest(c, '朱雀检测尚未配置：请在「设置 → AI 服务 → 检测模型」配置后再用朱雀引导改写')
+      }
+      if (!out.ok) {
+        logTaskError('AiDetect', 'humanize', { provider: 'zhuque', error: out.error })
+        return badRequest(c, `朱雀检测失败：${out.error}`)
+      }
+      const content = out.content
+      const charCount = countNovelChars(content)
+      const baselinePct = (out.baseline.ratio_confidence * 100).toFixed(2)
+      const finalPct = (out.final.ratio_confidence * 100).toFixed(2)
+      const pipeline = out.accepted > 0
+        ? `zhuque-guided-surgery (${out.attempts}轮, 朱雀疑似 ${baselinePct}% → ${finalPct}%)`
+        : `zhuque-guarded (${out.attempts}轮, 朱雀疑似 ${baselinePct}% → ${finalPct}%，未改善已保留原文)`
+      logTaskSuccess('AiDetect', 'humanize', {
+        provider: 'zhuque',
+        char_count: charCount,
+        attempts: out.attempts,
+        accepted: out.accepted,
+        baseline_ratio: out.baseline.ratio_confidence,
+        final_ratio: out.final.ratio_confidence,
+      })
+      return success(c, {
+        content,
+        char_count: charCount,
+        pipeline,
+        zhuque_result: out.final,
+        warning: out.warning,
+      })
+    }
     const out = await humanizeAiText(
       { text, detection },
       {

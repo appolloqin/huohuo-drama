@@ -10,7 +10,33 @@
     <div v-if="!canGenerate" class="credits-bar">{{ tm.credits.noCreditsCannotGenerate }}</div>
 
     <div class="hub-stack">
-      <section class="card hub-input" :class="{ 'has-result': scanResult || scanRunning }">
+      <section
+        class="card hub-input"
+        :class="{ 'has-result': detectProvider === 'local' ? (scanResult || scanRunning) : (zhuqueResult || zhuqueRunning) }"
+      >
+        <div class="provider-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="detectProvider === 'local'"
+            :class="['provider-tab', { active: detectProvider === 'local' }]"
+            @click="detectProvider = 'local'"
+          >
+            <span class="provider-tab-title">{{ tm.aiDetectHub.providerLocal }}</span>
+            <span class="provider-tab-hint">{{ tm.aiDetectHub.providerLocalHint }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="detectProvider === 'zhuque'"
+            :class="['provider-tab', { active: detectProvider === 'zhuque' }]"
+            @click="detectProvider = 'zhuque'"
+          >
+            <span class="provider-tab-title">{{ tm.aiDetectHub.providerZhuque }}</span>
+            <span class="provider-tab-hint">{{ tm.aiDetectHub.providerZhuqueHint }}</span>
+          </button>
+        </div>
+
         <div class="mode-tabs">
           <button
             v-for="tab in modeTabs"
@@ -21,7 +47,7 @@
           >{{ tab.label }}</button>
         </div>
 
-        <div class="genre-row">
+        <div v-if="detectProvider === 'local'" class="genre-row">
           <span class="field-label">{{ tm.aiDetectHub.genre }}</span>
           <div class="genre-tabs" role="radiogroup" :aria-label="tm.aiDetectHub.genre">
             <button
@@ -72,20 +98,25 @@
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="scanRunning || !canSubmit"
-            @click="startAiScan"
+            :disabled="scanBusy || !canSubmit || (detectProvider === 'zhuque' && zhuqueConfigured === false)"
+            @click="startDetect"
           >
-            {{ scanRunning ? tm.novel.aiDetecting : tm.novel.aiDetect }}
+            {{ scanBusy
+              ? tm.novel.aiDetecting
+              : (detectProvider === 'zhuque' ? tm.aiDetectHub.zhuqueDetect : tm.novel.aiDetect) }}
           </button>
           <button
             type="button"
             class="btn"
-            :disabled="rewriteRunning || scanRunning || !canHumanize"
+            :disabled="rewriteRunning || scanBusy || !canHumanize"
             @click="startHumanizeRewrite"
           >
             {{ rewriteRunning ? tm.aiDetectHub.humanizing : tm.aiDetectHub.humanize }}
           </button>
         </div>
+        <p v-if="detectProvider === 'zhuque' && zhuqueConfigured === false" class="hub-needs-review">
+          {{ zhuqueConfigMessage || tm.aiDetectHub.zhuqueNotConfigured }}
+        </p>
         <p class="hub-action-hint">{{ tm.aiDetectHub.humanizeHint }}</p>
       </section>
 
@@ -95,8 +126,19 @@
           <span class="dim">{{ tx(tm.aiDetectHub.humanizeCharCount, { n: formatNovelWords(humanizedCharCount) }) }}</span>
         </div>
         <p v-if="humanizePipeline" class="hub-pipeline">{{ tx(tm.aiDetectHub.humanizePipeline, { p: humanizePipeline }) }}</p>
-        <p v-if="humanizeCompare" class="hub-compare" :class="{ 'hub-compare-flat': humanizeCompareFlat }">
+        <p
+          v-if="detectProvider === 'local' && humanizeCompare"
+          class="hub-compare"
+          :class="{ 'hub-compare-flat': humanizeCompareFlat }"
+        >
           {{ humanizeCompare }}
+        </p>
+        <p
+          v-else-if="detectProvider === 'zhuque' && zhuqueCompare"
+          class="hub-compare"
+          :class="{ 'hub-compare-flat': zhuqueCompareFlat }"
+        >
+          {{ zhuqueCompare }}
         </p>
         <p class="hub-perplexity-note">{{ tm.aiDetectHub.humanizePerplexityNote }}</p>
         <textarea class="input hub-humanize-text" :value="humanizedText" readonly rows="14" />
@@ -105,10 +147,12 @@
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="scanRunning || !humanizedText"
+            :disabled="scanBusy || !humanizedText"
             @click="rescanAfterRewrite"
           >
-            {{ scanRunning ? tm.aiDetectHub.analyzing : tm.aiDetectHub.humanizeDetectResult }}
+            {{ scanBusy
+              ? tm.aiDetectHub.analyzing
+              : (detectProvider === 'zhuque' ? tm.aiDetectHub.zhuqueRetest : tm.aiDetectHub.humanizeDetectResult) }}
           </button>
           <button v-if="detectMode === 'text'" type="button" class="btn btn-sm btn-primary" @click="applyHumanized">
             {{ tm.aiDetectHub.humanizeApply }}
@@ -116,7 +160,7 @@
         </div>
       </section>
 
-      <section ref="scanPanelRef" class="card hub-result" v-if="scanResult || scanRunning">
+      <section ref="scanPanelRef" class="card hub-result" v-if="detectProvider === 'local' && (scanResult || scanRunning)">
         <div v-if="scanRunning" class="hub-loading">{{ tm.aiDetectHub.analyzing }}</div>
         <div v-else-if="scanResult" class="ai-detect-body">
           <p v-if="scanResult.pipeline" class="hub-pipeline">{{ scanResult.pipeline }}</p>
@@ -153,6 +197,13 @@
             <template v-if="scanResult.elapsed_ms != null">
               · {{ tx(tm.novel.aiDetectElapsed, { ms: scanResult.elapsed_ms }) }}
             </template>
+          </p>
+          <p v-if="scanResult.platform_window" class="ai-detect-time">
+            {{ tx(tm.novel.aiDetectPlatformWindow, {
+              window: scanResult.platform_window.window_chars || 240,
+              ai: scanResult.platform_window.ai_score,
+              human: scanResult.platform_window.human_score ?? Math.round((100 - scanResult.platform_window.ai_score) * 100) / 100,
+            }) }}
           </p>
           <p v-if="scanResult.ai_detect_warning" class="hub-disclaimer">{{ scanResult.ai_detect_warning }}</p>
           <p v-else class="hub-disclaimer">{{ tm.aiDetectHub.zhuqueDisclaimer }}</p>
@@ -263,6 +314,114 @@
           </div>
         </div>
       </section>
+
+      <section
+        v-if="detectProvider === 'zhuque' && (zhuqueResult || zhuqueRunning)"
+        ref="zhuquePanelRef"
+        class="card hub-result zhuque-report"
+      >
+        <div v-if="zhuqueRunning" class="hub-loading">{{ tm.aiDetectHub.zhuqueAnalyzing }}</div>
+        <div v-else-if="zhuqueResult" class="ai-detect-body">
+          <div class="zhuque-head">
+            <div>
+              <h2 class="zhuque-title">{{ tm.aiDetectHub.zhuqueReportTitle }}</h2>
+              <p v-if="zhuqueResult.source_name" class="hub-source">
+                {{ tm.aiDetectHub.sourceFile }}：{{ zhuqueResult.source_name }}
+              </p>
+            </div>
+            <div class="zhuque-head-actions">
+              <button type="button" class="btn btn-sm" @click="copyZhuqueReport">
+                {{ tm.aiDetectHub.zhuqueCopyReport }}
+              </button>
+              <button type="button" class="btn btn-sm" @click="downloadZhuqueReport">
+                {{ tm.aiDetectHub.zhuqueDownloadReport }}
+              </button>
+            </div>
+          </div>
+
+          <p class="hub-disclaimer">{{ tm.aiDetectHub.zhuqueOfficialNote }}</p>
+          <p v-if="zhuqueResult.analysis_note" class="hub-note">{{ zhuqueResult.analysis_note }}</p>
+
+          <div class="ai-detect-score" :class="zhuqueVerdictClass">
+            <p class="ai-detect-score-label">{{ tm.aiDetectHub.zhuqueRiskRatio }}</p>
+            <p class="ai-detect-score-value">{{ formatRatioPercent(zhuqueResult.ratio_confidence) }}</p>
+            <p class="ai-detect-verdict">{{ zhuqueVerdictLabel }}</p>
+            <p class="ai-detect-confidence">
+              {{ tx(tm.aiDetectHub.zhuqueSoftmax, { v: formatRatioPercent(zhuqueResult.softmax_confidence) }) }}
+            </p>
+          </div>
+
+          <div class="zhuque-ratio-grid">
+            <div class="ai-detect-metric">
+              <span class="ai-detect-metric-label">{{ tm.aiDetectHub.zhuqueLabelHuman }}</span>
+              <span class="ai-detect-metric-value">{{ formatRatioPercent(zhuqueResult.labels_ratio.human) }}</span>
+            </div>
+            <div class="ai-detect-metric">
+              <span class="ai-detect-metric-label">{{ tm.aiDetectHub.zhuqueLabelAi }}</span>
+              <span class="ai-detect-metric-value">{{ formatRatioPercent(zhuqueResult.labels_ratio.ai) }}</span>
+            </div>
+            <div class="ai-detect-metric">
+              <span class="ai-detect-metric-label">{{ tm.aiDetectHub.zhuqueLabelSuspected }}</span>
+              <span class="ai-detect-metric-value">{{ formatRatioPercent(zhuqueResult.labels_ratio.suspected_ai) }}</span>
+            </div>
+          </div>
+
+          <p class="zhuque-meta">{{ zhuqueMetaSummary }}</p>
+          <p class="ai-detect-time">
+            {{ tx(tm.novel.aiDetectLastAt, { time: formatDetectTime(zhuqueResult.detected_at) }) }}
+            · {{ tx(tm.novel.aiDetectElapsed, { ms: zhuqueResult.elapsed_ms }) }}
+            · {{ zhuqueResult.is_merge ? tm.aiDetectHub.zhuqueMergedMode : tm.aiDetectHub.zhuqueSplitMode }}
+          </p>
+
+          <div class="ai-detect-segments">
+            <div class="zhuque-seg-head">
+              <p class="ai-detect-signals-title">
+                {{ tm.aiDetectHub.zhuqueSegmentsTitle }}
+                <span class="dim">（{{ zhuqueResult.risk_segment_count }}/{{ zhuqueResult.segments.length }}）</span>
+              </p>
+              <div class="genre-tabs" role="radiogroup">
+                <button
+                  type="button"
+                  role="radio"
+                  :aria-checked="zhuqueFilter === 'all'"
+                  :class="['genre-tab', { active: zhuqueFilter === 'all' }]"
+                  @click="zhuqueFilter = 'all'"
+                >{{ tm.aiDetectHub.zhuqueFilterAll }}</button>
+                <button
+                  type="button"
+                  role="radio"
+                  :aria-checked="zhuqueFilter === 'risk'"
+                  :class="['genre-tab', { active: zhuqueFilter === 'risk' }]"
+                  @click="zhuqueFilter = 'risk'"
+                >{{ tm.aiDetectHub.zhuqueFilterRisk }}</button>
+              </div>
+            </div>
+            <p v-if="!zhuqueVisibleSegments.length" class="field-hint">
+              {{ tm.aiDetectHub.zhuqueSegmentsEmpty }}
+            </p>
+            <ul v-else class="ai-segment-list">
+              <li
+                v-for="seg in zhuqueVisibleSegments"
+                :key="`${seg.order}-${seg.position?.[0] ?? 0}`"
+                class="ai-segment-item"
+                :class="`band-${zhuqueBand(seg)}`"
+              >
+                <div class="ai-segment-head">
+                  <span>#{{ seg.order }} · {{ zhuqueSegLabel(seg) }}</span>
+                  <span>{{ formatRatioPercent(seg.conf) }}</span>
+                </div>
+                <p class="zhuque-seg-meta">
+                  <template v-if="seg.position">
+                    [{{ seg.position[0] }}, {{ seg.position[1] }}) ·
+                  </template>
+                  {{ tx(tm.aiDetectHub.zhuqueCharCount, { n: seg.char_count }) }}
+                </p>
+                <p v-if="seg.text" class="ai-segment-text">{{ seg.text }}</p>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
     </div>
   </div>
 </template>
@@ -272,7 +431,13 @@ definePageMeta({ name: 'ai-detect', keepalive: true })
 // ── AI 检测 Hub：文本 / 文件 / 音视频 + 去 AI 味改写 ──
 
 import { toast } from 'vue-sonner'
-import { aiDetectAPI, type AiDetectHubResult } from '~/composables/use-api'
+import {
+  aiDetectAPI,
+  type AiDetectHubResult,
+  type ZhuqueDetectResult,
+  type ZhuqueFileDetectResult,
+  type ZhuqueSegment,
+} from '~/composables/use-api'
 import { useCreditsGate } from '~/composables/use-credits-gate'
 import { formatNovelCharCount } from '~/common/novel/novelCharCount'
 import { useI18n, tx } from '~/composables/use-i18n'
@@ -280,6 +445,8 @@ import { useI18n, tx } from '~/composables/use-i18n'
 const { messages: tm, init, lang } = useI18n()
 const { canGenerate, guardGenerate } = useCreditsGate()
 
+type DetectProvider = 'local' | 'zhuque'
+const detectProvider = ref<DetectProvider>('local')
 const detectMode = ref<'text' | 'file' | 'audio' | 'video'>('text')
 type DetectGenre = 'web_fiction' | 'official' | 'academic' | 'media'
 const detectGenre = ref<DetectGenre>('web_fiction')
@@ -295,6 +462,15 @@ const scanBeforeRewrite = ref<AiDetectHubResult | null>(null)
 const scanResult = ref<AiDetectHubResult | null>(null)
 const scanPanelRef = ref<HTMLElement | null>(null)
 const humanizeRef = ref<HTMLElement | null>(null)
+// ── 腾讯朱雀官方检测 ──
+const zhuqueRunning = ref(false)
+const scanBusy = computed(() => scanRunning.value || zhuqueRunning.value)
+const zhuqueConfigured = ref<boolean | null>(null)
+const zhuqueConfigMessage = ref('')
+const zhuqueResult = ref<ZhuqueFileDetectResult | null>(null)
+const zhuqueBeforeRewrite = ref<ZhuqueDetectResult | null>(null)
+const zhuqueFilter = ref<'all' | 'risk'>('all')
+const zhuquePanelRef = ref<HTMLElement | null>(null)
 const feedbackConsent = ref(false)
 const feedbackSending = ref(false)
 const feedbackSent = ref(false)
@@ -338,12 +514,17 @@ const genreOptions = computed(() => [
   { id: 'media' as const, label: tm.value.aiDetectHub.genreMedia },
 ])
 
-const modeTabs = computed(() => [
-  { id: 'text' as const, label: tm.value.aiDetectHub.tabText },
-  { id: 'file' as const, label: tm.value.aiDetectHub.tabFile },
-  { id: 'audio' as const, label: tm.value.aiDetectHub.tabAudio },
-  { id: 'video' as const, label: tm.value.aiDetectHub.tabVideo },
-])
+const modeTabs = computed(() => {
+  const tabs: Array<{ id: 'text' | 'file' | 'audio' | 'video'; label: string }> = [
+    { id: 'text', label: tm.value.aiDetectHub.tabText },
+    { id: 'file', label: tm.value.aiDetectHub.tabFile },
+  ]
+  if (detectProvider.value === 'local') {
+    tabs.push({ id: 'audio', label: tm.value.aiDetectHub.tabAudio })
+    tabs.push({ id: 'video', label: tm.value.aiDetectHub.tabVideo })
+  }
+  return tabs
+})
 
 const fileAccept = computed(() => {
   if (detectMode.value === 'file') return '.txt,.md,.text,.srt,.vtt,.csv,.log,.json,.pdf,.doc,.docx'
@@ -364,6 +545,7 @@ const canSubmit = computed(() => {
 
 const humanizeSourceText = computed(() => {
   if (detectMode.value === 'text') return pasteText.value.trim()
+  if (detectProvider.value === 'zhuque') return (zhuqueResult.value?.transcript || '').trim()
   if (scanResult.value?.transcript?.trim()) return scanResult.value.transcript.trim()
   return pasteText.value.trim()
 })
@@ -391,6 +573,143 @@ const humanizeCompare = computed(() => {
     pplAfter: after.perplexity ?? '—',
   })
 })
+
+function formatRatioPercent(v: number | null | undefined) {
+  if (v == null || !Number.isFinite(v)) return '—'
+  const pct = Math.max(0, Math.min(1, v)) * 100
+  return `${Number(pct.toFixed(2))}%`
+}
+
+const zhuqueRisk = computed(() => {
+  const r = zhuqueResult.value
+  if (!r) return 0
+  if (Number.isFinite(r.ratio_confidence)) return r.ratio_confidence
+  return (r.labels_ratio?.ai ?? 0) + (r.labels_ratio?.suspected_ai ?? 0)
+})
+
+const zhuqueVerdictClass = computed(() => {
+  const v = zhuqueRisk.value
+  if (v >= 0.5) return 'verdict-ai'
+  if (v >= 0.15) return 'verdict-mixed'
+  return 'verdict-human'
+})
+
+const zhuqueVerdictLabel = computed(() => {
+  const v = zhuqueRisk.value
+  if (v >= 0.8) return tm.value.aiDetectHub.zhuqueVerdictAiHigh
+  if (v >= 0.5) return tm.value.aiDetectHub.zhuqueVerdictSuspected
+  if (v >= 0.15) return tm.value.aiDetectHub.zhuqueVerdictMixed
+  return tm.value.aiDetectHub.zhuqueVerdictHuman
+})
+
+const zhuqueVisibleSegments = computed(() => {
+  const segs = zhuqueResult.value?.segments || []
+  return zhuqueFilter.value === 'risk' ? segs.filter(s => s.label_name !== 'human') : segs
+})
+
+const zhuqueMetaSummary = computed(() => {
+  const r = zhuqueResult.value
+  if (!r) return ''
+  const tokens = r.usage.makers_total_tokens ?? r.usage.total_tokens
+  return tx(tm.value.aiDetectHub.zhuqueMetaSummary, {
+    chars: formatNovelWords(r.text_chars),
+    segs: r.segments.length,
+    risk: r.risk_segment_count,
+    tokens: tokens ?? '—',
+  })
+})
+
+const zhuqueCompareFlat = computed(() => {
+  const before = zhuqueBeforeRewrite.value
+  const after = zhuqueResult.value
+  if (!before || !after || !humanizedText.value) return false
+  return Math.abs((after.ratio_confidence ?? 0) - (before.ratio_confidence ?? 0)) < 0.02
+})
+
+const zhuqueCompare = computed(() => {
+  const before = zhuqueBeforeRewrite.value
+  const after = zhuqueResult.value
+  if (!before || !after || !humanizedText.value) return ''
+  if (zhuqueCompareFlat.value) return tm.value.aiDetectHub.zhuqueCompareNoChange
+  return tx(tm.value.aiDetectHub.zhuqueCompare, {
+    before: formatRatioPercent(before.ratio_confidence),
+    after: formatRatioPercent(after.ratio_confidence),
+  })
+})
+
+function zhuqueBand(seg: ZhuqueSegment) {
+  if (seg.label_name === 'ai') return 'ai'
+  if (seg.label_name === 'suspected_ai') return 'suspected'
+  return 'human'
+}
+
+function zhuqueSegLabel(seg: ZhuqueSegment) {
+  const h = tm.value.aiDetectHub
+  if (seg.label_name === 'ai') return h.zhuqueSegAi
+  if (seg.label_name === 'suspected_ai') return h.zhuqueSegSuspected
+  return h.zhuqueSegHuman
+}
+
+function escapeReportCell(text: string) {
+  return String(text || '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+}
+
+function buildZhuqueReportText() {
+  const r = zhuqueResult.value
+  if (!r) return ''
+  const h = tm.value.aiDetectHub
+  const lines: string[] = []
+  lines.push(`# ${h.zhuqueReportTitle}`)
+  if (r.source_name) lines.push(`${h.zhuqueReportSource}: ${r.source_name}`)
+  lines.push(`${h.zhuqueReportTime}: ${formatDetectTime(r.detected_at)}`)
+  lines.push(`${h.zhuqueReportElapsed}: ${r.elapsed_ms} ms`)
+  lines.push('')
+  lines.push(`## ${h.zhuqueReportOverall}`)
+  lines.push(`- ${h.zhuqueRiskRatio}: ${formatRatioPercent(r.ratio_confidence)}`)
+  lines.push(`- ${tx(h.zhuqueSoftmax, { v: formatRatioPercent(r.softmax_confidence) })}`)
+  lines.push(`- ${h.zhuqueLabelHuman}: ${formatRatioPercent(r.labels_ratio.human)}`)
+  lines.push(`- ${h.zhuqueLabelAi}: ${formatRatioPercent(r.labels_ratio.ai)}`)
+  lines.push(`- ${h.zhuqueLabelSuspected}: ${formatRatioPercent(r.labels_ratio.suspected_ai)}`)
+  lines.push(`- ${zhuqueMetaSummary.value}`)
+  if (r.usage.total_tokens != null) lines.push(`- ${h.zhuqueReportTokens}: ${r.usage.total_tokens}`)
+  if (r.usage.makers_total_tokens != null) lines.push(`- ${h.zhuqueReportMakersTokens}: ${r.usage.makers_total_tokens}`)
+  lines.push(`- ${r.is_merge ? h.zhuqueMergedMode : h.zhuqueSplitMode}`)
+  if (r.analysis_note) lines.push(`- ${h.zhuqueReportNote}: ${r.analysis_note}`)
+  lines.push('')
+  lines.push(`## ${h.zhuqueReportSegments} (${r.risk_segment_count}/${r.segments.length})`)
+  lines.push(`| # | ${h.zhuqueReportLabel} | ${h.zhuqueReportConf} | ${h.zhuqueReportPosition} | ${h.zhuqueReportChars} | ${h.zhuqueReportText} |`)
+  lines.push('|---|---|---:|---|---:|---|')
+  for (const seg of r.segments) {
+    const pos = seg.position ? `[${seg.position[0]}, ${seg.position[1]})` : '—'
+    lines.push(`| ${seg.order} | ${zhuqueSegLabel(seg)} (label ${seg.label}) | ${formatRatioPercent(seg.conf)} | ${pos} | ${seg.char_count} | ${escapeReportCell(seg.text)} |`)
+  }
+  return lines.join('\n')
+}
+
+async function copyZhuqueReport() {
+  if (!zhuqueResult.value || !import.meta.client) return
+  try {
+    await navigator.clipboard.writeText(buildZhuqueReportText())
+    toast.success(tm.value.aiDetectHub.zhuqueReportCopied)
+  } catch {
+    toast.error(tm.value.aiDetectHub.zhuqueCopyReport)
+  }
+}
+
+function downloadZhuqueReport() {
+  if (!zhuqueResult.value || !import.meta.client) return
+  const blob = new Blob([buildZhuqueReportText()], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  a.href = url
+  a.download = `zhuque-detect-report-${stamp}.md`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+  toast.success(tm.value.aiDetectHub.zhuqueReportDownloaded)
+}
 
 const verdictClass = computed(() => {
   const v = scanResult.value?.verdict
@@ -503,6 +822,8 @@ function aiSuggestionAdvice(item: NonNullable<AiDetectHubResult['suggestions']>[
       return n.aiDetectAdvicePunctuation
     case 'lexical':
       return n.aiDetectAdviceLexical
+    case 'ai_lexicon':
+      return tx(n.aiDetectAdviceAiLexicon, { word: item.match_text || '', count })
     case 'perplexity': {
       const parts = []
       const isHead = (item.char_start ?? 0) <= 4
@@ -526,6 +847,7 @@ function aiSignalLabel(key: string) {
     phrase_repetition: tm.value.novel.aiDetectSignalPhraseRepetition,
     punctuation_rhythm: tm.value.novel.aiDetectSignalPunctuationRhythm,
     colloquial_markers: tm.value.novel.aiDetectSignalColloquialMarkers,
+    ai_lexicon_tier1: tm.value.novel.aiDetectSignalAiLexicon,
     perplexity: tm.value.novel.aiDetectPerplexity,
     mean_logprob: tm.value.novel.aiDetectMeanLogprob,
   }
@@ -533,7 +855,7 @@ function aiSignalLabel(key: string) {
 }
 
 function buildDetectionPayload() {
-  if (!scanResult.value) return null
+  if (detectProvider.value !== 'local' || !scanResult.value) return null
   const r = scanResult.value
   return {
     probability: r.probability,
@@ -548,10 +870,29 @@ function buildDetectionPayload() {
   }
 }
 
+function scrollToZhuquePanel() {
+  nextTick(() => {
+    zhuquePanelRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
 async function rescanAfterRewrite() {
-  if (!guardGenerate()) return
   const text = humanizedText.value.trim()
   if (!text) return
+  if (detectProvider.value === 'zhuque') {
+    zhuqueRunning.value = true
+    try {
+      zhuqueResult.value = await aiDetectAPI.zhuqueDetect({ text, is_merge: false })
+      zhuqueFilter.value = 'all'
+      scrollToZhuquePanel()
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      zhuqueRunning.value = false
+    }
+    return
+  }
+  if (!guardGenerate()) return
   scanRunning.value = true
   try {
     scanResult.value = await aiDetectAPI.detectText(text, { genre: detectGenre.value })
@@ -576,17 +917,30 @@ async function startHumanizeRewrite() {
   humanizedText.value = ''
   humanizePipeline.value = ''
   scanBeforeRewrite.value = scanResult.value ? { ...scanResult.value } : null
+  zhuqueBeforeRewrite.value = zhuqueResult.value ? { ...zhuqueResult.value } : null
   try {
     const res = await aiDetectAPI.humanize({
       text,
+      provider: detectProvider.value === 'zhuque' ? 'zhuque' : 'local',
       detection: buildDetectionPayload(),
     })
     humanizedText.value = res.content || ''
     humanizedCharCount.value = res.char_count || 0
     humanizePipeline.value = res.pipeline || ''
-    toast.success(tm.value.aiDetectHub.humanizeDone)
+    if (res.warning) {
+      toast.warning(res.warning)
+    } else {
+      toast.success(tm.value.aiDetectHub.humanizeDone)
+    }
     nextTick(() => humanizeRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
-    await rescanAfterRewrite()
+    if (detectProvider.value === 'zhuque' && res.zhuque_result) {
+      // 后端已用朱雀完成基线/复检，直接展示最终报告，避免再次扣额度
+      zhuqueResult.value = res.zhuque_result
+      zhuqueFilter.value = 'all'
+      scrollToZhuquePanel()
+    } else {
+      await rescanAfterRewrite()
+    }
   } catch (e: any) {
     toast.error(e.message)
   } finally {
@@ -635,6 +989,41 @@ async function submitFeedback(label: 'human' | 'ai') {
   }
 }
 
+async function startZhuqueScan() {
+  if (!guardGenerate()) return
+  zhuqueRunning.value = true
+  zhuqueResult.value = null
+  zhuqueBeforeRewrite.value = null
+  scanBeforeRewrite.value = null
+  humanizedText.value = ''
+  humanizePipeline.value = ''
+  zhuqueFilter.value = 'all'
+  scrollToZhuquePanel()
+  try {
+    if (detectMode.value === 'text') {
+      zhuqueResult.value = await aiDetectAPI.zhuqueDetect({
+        text: pasteText.value,
+        is_merge: false,
+      })
+    } else if (detectMode.value === 'file' && uploadFile.value) {
+      zhuqueResult.value = await aiDetectAPI.zhuqueDetectFile(uploadFile.value, { is_merge: false })
+    }
+    scrollToZhuquePanel()
+  } catch (e: any) {
+    toast.error(e.message)
+  } finally {
+    zhuqueRunning.value = false
+  }
+}
+
+async function startDetect() {
+  if (detectProvider.value === 'zhuque') {
+    await startZhuqueScan()
+    return
+  }
+  await startAiScan()
+}
+
 async function startAiScan() {
   if (!guardGenerate()) return
   scanRunning.value = true
@@ -664,15 +1053,47 @@ async function startAiScan() {
   }
 }
 
+async function refreshZhuqueStatus() {
+  try {
+    const st = await aiDetectAPI.zhuqueStatus()
+    zhuqueConfigured.value = !!st?.configured
+    zhuqueConfigMessage.value = st?.message || ''
+  } catch {
+    zhuqueConfigured.value = null
+  }
+}
+
+watch(detectProvider, () => {
+  if (detectProvider.value === 'zhuque') {
+    refreshZhuqueStatus()
+  }
+  if (detectProvider.value === 'zhuque' && (detectMode.value === 'audio' || detectMode.value === 'video')) {
+    detectMode.value = 'text'
+  }
+  scanResult.value = null
+  zhuqueResult.value = null
+  scanBeforeRewrite.value = null
+  zhuqueBeforeRewrite.value = null
+  humanizedText.value = ''
+  humanizePipeline.value = ''
+  feedbackSent.value = false
+  feedbackConsent.value = false
+  zhuqueFilter.value = 'all'
+})
+
 watch(detectMode, () => {
   uploadFile.value = null
   humanizedText.value = ''
   humanizePipeline.value = ''
   scanBeforeRewrite.value = null
+  zhuqueBeforeRewrite.value = null
   if (fileInputRef.value) fileInputRef.value.value = ''
 })
 
-onMounted(() => init())
+onMounted(async () => {
+  await init()
+  await refreshZhuqueStatus()
+})
 </script>
 
 <style scoped>
@@ -1227,5 +1648,94 @@ onMounted(() => init())
 }
 .hub-result {
   scroll-margin-top: 16px;
+}
+.provider-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.provider-tab {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+.provider-tab:hover {
+  border-color: rgba(76, 125, 255, 0.35);
+}
+.provider-tab.active {
+  background: var(--accent-bg);
+  border-color: rgba(76, 125, 255, 0.35);
+}
+.provider-tab-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.provider-tab.active .provider-tab-title {
+  color: var(--accent-text);
+}
+.provider-tab-hint {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+.zhuque-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+.zhuque-title {
+  margin: 0 0 4px;
+  font-size: 17px;
+  font-weight: 700;
+}
+.zhuque-report .hub-source {
+  margin-bottom: 0;
+}
+.zhuque-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.zhuque-ratio-grid {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.zhuque-meta {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+.zhuque-seg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+}
+.zhuque-seg-head .ai-detect-signals-title {
+  margin: 0;
+}
+.zhuque-seg-meta {
+  margin: 0 0 4px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
 }
 </style>

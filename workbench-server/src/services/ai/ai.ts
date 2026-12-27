@@ -156,6 +156,26 @@ export async function getTextConfigWithModels(): Promise<{
   return rowToTextConfigBundle(active)
 }
 
+/**
+ * 按模型名提示挑选已启用的文本配置（例：手动整章去AI味优先走 kimi-k3）。
+ * 未命中时返回 null，调用方自行回退到默认最高优先级配置。
+ */
+export async function getTextConfigForModelHint(modelPattern: RegExp): Promise<{
+  cfg: AIConfig
+  models: string[]
+  settings: Record<string, unknown>
+} | null> {
+  const rows = (await aiConfigsRepo.listServiceConfigsByType('text'))
+    .filter(r => r.isActive)
+    .sort((a, b) => (b.priority || 0) - (a.priority || 0))
+  for (const row of rows) {
+    const bundle = rowToTextConfigBundle(row)
+    const hit = bundle.models.find(m => modelPattern.test(m))
+    if (hit) return { ...bundle, cfg: { ...bundle.cfg, model: hit } }
+  }
+  return null
+}
+
 function rowToTextConfigBundle(active: {
   id: number
   provider: string | null
@@ -578,6 +598,11 @@ export type ChatCompletionOptions = {
    * 审校调用建议开启，减少散文总因挤掉 dimensions。
    */
   responseFormatJsonObject?: boolean
+  /**
+   * 正文类调用：finish_reason=length 时抛出可重试错误（并触发 maxTokens 抬升），
+   * 避免截断稿被静默当成完整输出。
+   */
+  rejectTruncated?: boolean
 }
 
 async function maybeChargeText(cfg: AIConfig, messages: ChatMessage[], output: string, usage: any, billing?: TextBillingContext) {
@@ -1116,7 +1141,7 @@ function buildChatCompletionExtraBody(cfg: AIConfig): Record<string, unknown> {
       extra.enable_thinking = false
     }
 
-    const reasoningLike = /reasoner|thinking|deepseek-v[34]|deepseek-r1|r1-|o[134]-|gpt-5|gemini.*thinking/i.test(model)
+    const reasoningLike = /reasoner|thinking|deepseek-v[34]|deepseek-flash|deepseek-r1|r1-|o[134]-|gpt-5|gemini.*thinking/i.test(model)
     if (reasoningLike && !isMiniMaxTextConfig(cfg)) {
       extra.enable_thinking = false
       extra.thinking = { type: 'disabled' }
@@ -1226,7 +1251,7 @@ export function buildChatCompletionRequestBody(
 
 /** DeepSeek V4：默认开思考；关思考后部分网关仍把正文塞进 reasoning_content */
 export function isDeepSeekV4FamilyModel(model: string): boolean {
-  return /deepseek-v[34]|deepseek-chat|deepseek-reasoner/i.test(model || '')
+  return /deepseek-v[34]|deepseek-chat|deepseek-reasoner|deepseek-flash/i.test(model || '')
 }
 
 /** DeepSeek-V4 / reasoner / 阿里等：把关思考写进最终请求体 */
@@ -1237,7 +1262,7 @@ export function applyNonMiniMaxThinkingDisable(body: Record<string, unknown>, cf
   delete body.reasoning_effort
   delete body.thinking_budget
   body.enable_thinking = false
-  const reasoningLike = /reasoner|thinking|deepseek-v[34]|deepseek-r1|r1-|o[134]-|gpt-5|gemini.*thinking/i.test(model)
+  const reasoningLike = /reasoner|thinking|deepseek-v[34]|deepseek-flash|deepseek-r1|r1-|o[134]-|gpt-5|gemini.*thinking/i.test(model)
   const deepseekFamily = provider === 'deepseek' || isDeepSeekV4FamilyModel(model)
   if (reasoningLike || provider === 'ali' || deepseekFamily) {
     // Chat Completions 官方：thinking.type=disabled
@@ -1337,6 +1362,20 @@ async function chatCompletionTextOnce(
       `审校输出被截断（finish_reason=length，maxTokens=${maxTokens}），dimensions 可能未交齐，请提高输出上限后重试`,
     )
   }
+  // 正文类调用（如整章去AI味）：思考模型可能把 completion 预算烧在 thinking 上，
+  // 正文写到一半被 length 截断；必须抛出并重试，不能静默落库半章。
+  if (options.rejectTruncated && finishReason === 'length') {
+    logTaskWarn('AI', 'chat-completion-text-truncated', {
+      model: cfg.model,
+      maxTokens,
+      promptTokens: data?.usage?.prompt_tokens,
+      completionTokens: data?.usage?.completion_tokens,
+      chars: text.length,
+    })
+    throw new Error(
+      `正文输出被截断（finish_reason=length，maxTokens=${maxTokens}），请提高输出上限后重试`,
+    )
+  }
   const hasStructuredJson = (s: string) =>
     !!(extractAuditJsonFromText(s) || extractJsonBlobFromText(s))
   if (!text || (salvageMode === 'json' && !hasStructuredJson(text))) {
@@ -1395,7 +1434,8 @@ async function chatCompletionWithConfig(
   cfg: AIConfig,
 ): Promise<string> {
   const deepseekV4 = isDeepSeekV4FamilyModel(cfg.model)
-  const maxAttempts = isMiniMaxTextConfig(cfg) || deepseekV4 ? 3 : 2
+  const kimiK3 = isKimiK3FamilyModel(cfg.model)
+  const maxAttempts = isMiniMaxTextConfig(cfg) || deepseekV4 || kimiK3 ? 3 : 2
   let lastErr: Error | null = null
   let attemptOptions: ChatCompletionOptions = { ...options }
   let attemptMessages = messages
@@ -1422,7 +1462,9 @@ async function chatCompletionWithConfig(
           ? prev
           : deepseekV4
             ? Math.min(32768, Math.max(16384, prev * 2, prev + 4096))
-            : Math.min(16384, Math.max(prev + 1536, Math.round(prev * 1.35)))
+            : kimiK3
+              ? Math.min(32768, Math.max(16384, Math.round(prev * 1.6)))
+              : Math.min(16384, Math.max(prev + 1536, Math.round(prev * 1.35)))
         // DeepSeek 官方：thinking 模式下 temperature 无效。
         // 审校/显式关思考时禁止重试开思考，否则同文 temp=0 也会漂。
         const openThinking = shouldOpenDeepseekThinkingOnRetry({
@@ -1490,7 +1532,8 @@ export async function chatCompletionText(
   messages: ChatMessage[],
   options: ChatCompletionOptions = {},
 ): Promise<string> {
-  const cfg = await getTextConfig(options.billing ? {
+  // 与 completionPromptLogprobs / chatContinuationLogprobs 同口径：显式 config 优先
+  const cfg = options.config || await getTextConfig(options.billing ? {
     userId: options.billing.userId,
     role: options.billing.role,
   } : undefined)

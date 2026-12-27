@@ -12,8 +12,39 @@ import {
   repairUnbalancedDialogueQuotes,
 } from './novel-dialogue-quotes.js'
 
-const QUOTE_OPEN = new Set(['“', '「', '『'])
-const QUOTE_CLOSE = new Set(['”', '」', '』'])
+// 单引号心理 ‘…’ 与双引号对白同样是「引号区间」：拆句/重切/合并都必须当一个整体，
+// 否则会把一段心理拆成多段、把 ‘/’ 留在段尾/段首（排版错误且引号不闭合）。
+const QUOTE_OPEN = new Set(['“', '「', '『', '‘'])
+const QUOTE_CLOSE = new Set(['”', '」', '』', '’'])
+
+/**
+ * 章节阅读排版归一：顶格段落 + 段间空一行（与平台章节存储/展示格式一致）。
+ * 只清段首缩进（全角/半角）、行尾空白与多余空行，不改成句用字与标点。
+ * 注意：缩进/空格不是朱雀检测得分手段，这里只解决阅读格式，不用于「锁窗口」。
+ */
+export function normalizeChapterReadableLayout(text: string): string {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line.replace(/^[\s\u3000]+/, '').replace(/[ \t\u3000]+$/g, ''))
+    .filter(line => line.length > 0)
+    .join('\n\n')
+}
+
+/**
+ * 只去掉章节首尾的空行/末尾行尾空白（不改动正文行内容与段落排版）。
+ */
+export function trimOuterChapterBlankLines(text: string): string {
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n')
+  let start = 0
+  let end = lines.length
+  while (start < end && !lines[start]!.trim()) start += 1
+  while (end > start && !lines[end - 1]!.trim()) end -= 1
+  if (start >= end) return ''
+  const out = lines.slice(start, end)
+  out[out.length - 1] = out[out.length - 1]!.replace(/[ \t\u3000]+$/g, '')
+  return out.join('\n')
+}
 
 /** @deprecated 使用 normalizeNovelDialogueQuotes（含 ASCII/"/「」） */
 export function normalizeAsciiDialogueQuotes(text: string): string {
@@ -357,7 +388,7 @@ export function mergeLeadingCloseQuoteParagraphs(text: string): string {
   for (const raw of blocks) {
     const b = raw.trim()
     if (!b) continue
-    if (merged.length && /^[」』”]/.test(b)) {
+    if (merged.length && /^[」』”’]/.test(b)) {
       merged[merged.length - 1] = `${merged[merged.length - 1]}${b}`
       continue
     }
@@ -373,10 +404,10 @@ export function mergeLeadingCloseQuoteParagraphs(text: string): string {
 function looksLikeUnclosedDialogueContinuation(next: string): boolean {
   const t = next.trim()
   if (!t) return false
-  if (/^[」』”]/.test(t)) return true
+  if (/^[」』”’]/.test(t)) return true
   // 续句里很快出现收引号（模型把右引号拆到下一段）
   const early = t.slice(0, 96)
-  if (/[」』”]/.test(early)) return true
+  if (/[」』”’]/.test(early)) return true
   // 极短碎片（非新叙述墙）
   if ([...t].length <= 36 && sentenceCountInBlock(t) <= 1) return true
   return false

@@ -9,6 +9,7 @@ import {
 } from '../../agents/webnovel-prose-style.js'
 import { countNovelChars } from '../../common/novel/novel-char-limit.js'
 import { chatCompletionText, looksLikeModelThinkingLeak, sanitizeModelCreativeOutput, type TextBillingContext } from '../ai/ai.js'
+import { loadAgentSkills } from '../../agents/skills.js'
 import { buildNovelAgentSystem, novelAgentCompletionOptions } from './novel-agent-prompt.js'
 import { logTaskWarn } from '../../common/task/task-logger.js'
 import {
@@ -91,6 +92,7 @@ export async function polishNovelChapterProse(
       ? '本轮为**重写后口语化加码**：优先改书面腔与模板比喻，补语气词与句长参差。'
       : '',
     '**严禁**输出思考过程、任务分析、润色计划、英文、`<memory>` / `<think>` 等标签；只输出润色后的简体中文章节正文。',
+    loadAgentSkills('novel_chapter_writer', { skillKey: opts?.novelGenreSkillKey ?? null }),
   ].filter(Boolean).join('\n')
 
   const user = [
@@ -179,6 +181,7 @@ export async function ensureNovelChapterWithinLength(
       : '当前任务：将章节正文**补写到目标字数区间**，只在本稿已有场面上加厚冲突、反应与细节；禁止另起更早开篇时空，禁止另起结局。',
     '只输出处理后的完整简体中文正文；禁止输出【硬性字数】【待补写正文】【待压缩正文】等说明标记或任务复述。',
     '输入即待处理正文，勿引入本稿之外的旧稿结构。',
+    loadAgentSkills('novel_chapter_writer', { skillKey: novelGenreSkillKey ?? null }),
   ].join('\n')
 
   for (let attempt = 0; attempt < 2; attempt++) {

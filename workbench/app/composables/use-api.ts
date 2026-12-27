@@ -177,6 +177,26 @@ export type NovelAiDetection = {
     probability: number
     perplexity?: number
   }>
+  platform_window?: {
+    window_chars: number
+    threshold: number
+    ai_score: number
+    human_score: number
+    suspected_raw_chars: number
+    total_raw_chars: number
+    windows_total: number
+    suspected_windows: number
+    windows: Array<{
+      index: number
+      char_start: number
+      char_end: number
+      raw_chars: number
+      flat_len: number
+      tail: boolean
+      conf: number
+      label: 'human' | 'suspected_ai'
+    }>
+  }
   sampling?: {
     windows: Array<{
       label: string
@@ -261,6 +281,54 @@ export type AiDetectHubResult = NovelAiDetection & {
   transcript_source?: 'subtitle' | 'asr' | 'file' | 'input'
   analysis_note?: string
   pipeline?: string
+}
+
+/** 腾讯朱雀官方检测（EdgeOne Makers 网关）结果 */
+export type ZhuqueLabelName = 'human' | 'ai' | 'suspected_ai'
+
+export type ZhuqueSegment = {
+  /** 接口返回的 order（1 起） */
+  order: number
+  /** 原始 label：0 人工 / 1 AI / 2 疑似 AI */
+  label: number
+  label_name: ZhuqueLabelName
+  /** 分段置信度 0~1 */
+  conf: number
+  text: string
+  position: [number, number] | null
+  char_count: number
+}
+
+export type ZhuqueDetectResult = {
+  provider: 'zhuque'
+  status: string
+  text_chars: number
+  is_merge: boolean
+  softmax_confidence: number
+  ratio_confidence: number
+  labels_ratio: {
+    human: number
+    ai: number
+    suspected_ai: number
+    raw: Record<string, number>
+  }
+  segments: ZhuqueSegment[]
+  segment_count: number
+  risk_segment_count: number
+  usage: {
+    total_tokens: number | null
+    makers_total_tokens: number | null
+  }
+  detected_at: string
+  elapsed_ms: number
+  analysis_note?: string
+  msg?: string
+}
+
+export type ZhuqueFileDetectResult = ZhuqueDetectResult & {
+  source_type?: 'file'
+  source_name?: string
+  transcript?: string
 }
 
 async function uploadMultipart<T>(path: string, formData: FormData): Promise<T> {
@@ -895,6 +963,13 @@ export const novelAPI = {
     onFinal?: (content: string, meta?: NovelStreamFinalMeta) => void,
     onStatus?: (status: string) => void,
   ) => consumeNovelSSE(`/novel/chapters/${chapterId}/continue/stream`, body, onChunk, onStarted, onFinal, onStatus),
+  humanizeChapter: (chapterId: number, body: { text?: string }) =>
+    api.post<{
+      content: string
+      ai_detection?: NovelAiDetection | null
+      causal_change_record?: string | null
+      humanize_attempts?: number
+    }>(`/novel/chapters/${chapterId}/humanize`, body),
   generateChapter: (chapterId: number, body: { prompt: string; text?: string; target_length?: number; rewrite?: boolean }) =>
     api.post<{
       content: string
@@ -979,6 +1054,7 @@ export const aiDetectAPI = {
     api.post<{ id: number }>('/ai-detect/feedback', body),
   humanize: (body: {
     text: string
+    provider?: 'local' | 'zhuque'
     detection?: {
       probability?: number
       verdict?: string
@@ -990,7 +1066,27 @@ export const aiDetectAPI = {
         match_text?: string
       }>
     } | null
-  }) => api.post<{ content: string; char_count: number; pipeline?: string }>('/ai-detect/humanize', body),
+  }) => api.post<{
+    content: string
+    char_count: number
+    pipeline?: string
+    /** provider=zhuque 时返回最终朱雀复检结果，前端直接展示，避免重复扣额度 */
+    zhuque_result?: ZhuqueDetectResult | null
+    warning?: string
+  }>('/ai-detect/humanize', body),
+
+  /** 朱雀检测是否已在「设置 → AI 服务 → 检测模型」配置 */
+  zhuqueStatus: () => api.get<{ configured: boolean; message?: string }>('/ai-detect/zhuque/status'),
+  /** 腾讯朱雀官方文本检测 */
+  zhuqueDetect: (body: { text: string; is_merge?: boolean }) =>
+    api.post<ZhuqueDetectResult>('/ai-detect/zhuque', body),
+  /** 上传文件 → 后端提取正文 → 朱雀检测 */
+  zhuqueDetectFile: (file: File, opts?: { is_merge?: boolean }) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (opts?.is_merge != null) fd.append('is_merge', opts.is_merge ? 'true' : 'false')
+    return uploadMultipart<ZhuqueFileDetectResult>('/ai-detect/zhuque/file', fd)
+  },
 }
 
 // ── 分集 / 分镜 / 素材生成（流水线核心）────────────────────

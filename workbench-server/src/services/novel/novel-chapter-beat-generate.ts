@@ -26,6 +26,7 @@ import {
 } from '../ai/ai.js'
 import * as dramasRepo from '../../db/repos/dramas/index.js'
 import * as episodesRepo from '../../db/repos/episodes/index.js'
+import { loadAgentSkills } from '../../agents/skills.js'
 import { buildNovelAgentSystem, buildNovelAgentSystemForDrama, novelAgentCompletionOptions } from './novel-agent-prompt.js'
 import {
   resolveChapterBeatBudgets,
@@ -579,6 +580,7 @@ export async function generateNovelChapterByBeats(
     '章内进度：后拍勿把已写到完成态的过程无交代再完整演一遍（可一句承接；同主题加深/余波可以）。',
     '结构与章末止点服从【本章大纲边界】；禁止为凑字越过末拍。',
     `整章目标合计约 ${userTarget} 字（${minLen}～${maxLen}）；各拍自有预算，勿把字数挪到未写拍点。`,
+    loadAgentSkills('novel_chapter_writer', { skillKey: resolveNovelGenreSkillKey(meta) }),
   ].filter(Boolean).join('\n')
 
   const rewriteAntiSeam = chapterNumber >= 2

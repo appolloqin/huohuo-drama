@@ -170,7 +170,7 @@ export async function runNovelChapterDegradedTail(args: {
 /**
  * 去AI味（含章缝防护回退）。管线末环之一：须在大纲合规 + 一致性通过之后、平台审稿之前调用。
  */
-async function runGuardedAiHumanize(args: {
+export async function runGuardedAiHumanize(args: {
   content: string
   episodeId: number
   chapterNumber: number
@@ -179,6 +179,7 @@ async function runGuardedAiHumanize(args: {
   onProgress?: (status: string) => void
   prevTail: string
   chapterOutline?: string
+  force?: boolean
 }): Promise<{
   content: string
   ai_detection: EpisodeAiDetection | null
@@ -203,6 +204,7 @@ async function runGuardedAiHumanize(args: {
       meta,
       billing,
       onProgress,
+      force: args.force,
     })
     let content = humanizeOut.content
     let aiDetection = humanizeOut.ai_detection

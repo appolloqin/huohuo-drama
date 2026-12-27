@@ -361,6 +361,15 @@ async function bootstrapBuiltinAiProviders(pool: Pool) {
       presetModels: ['speech-2.8-hd'],
       description: 'TTS /v1/t2a_v2',
     },
+    {
+      name: 'zhuque-detect',
+      displayName: '腾讯朱雀 AI 文本检测',
+      serviceType: 'detect',
+      provider: 'zhuque',
+      defaultUrl: 'https://ai-gateway.edgeone.link/v1/providers/zhuque-text/classify',
+      presetModels: ['zhuque-text'],
+      description: 'EdgeOne Makers 网关 /v1/providers/zhuque-text/classify',
+    },
   ]
   for (const row of rows) {
     const [exists] = await pool.execute<RowDataPacket[]>(

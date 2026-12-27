@@ -1174,7 +1174,7 @@
             @click="applyServiceProviderPreset(serviceConfigFormState.service_type, preset)"
           >
             {{ preset.label }}
-            <span v-if="serviceConfigFormState.service_type !== 'text'" class="preset-pill-credit">· {{ preset.creditCost || 0 }} {{ tm.settings.creditsPerRun }}</span>
+            <span v-if="serviceConfigFormState.service_type !== 'text' && serviceConfigFormState.service_type !== 'detect'" class="preset-pill-credit">· {{ preset.creditCost || 0 }} {{ tm.settings.creditsPerRun }}</span>
           </button>
         </div>
         <label class="field">
@@ -1196,6 +1196,7 @@
           <span class="mono">{{ providerEndpointHint }}</span>
         </div>
         <p v-if="imageHuohuoDoubaoMismatchHint" class="field-hint field-hint-warn">{{ imageHuohuoDoubaoMismatchHint }}</p>
+        <p v-if="serviceConfigFormState.service_type === 'detect'" class="field-hint">{{ tm.settings.detectEndpointHint }}</p>
         <label class="field"><span class="field-label">{{ tm.settings.models }}</span><input v-model="serviceConfigFormState.modelStr" class="input" :placeholder="tm.settings.modelsPlaceholder" /></label>
         <label v-if="serviceConfigFormState.provider === 'minimax-h3'" class="field">
           <span class="field-label">{{ tm.settings.minimaxH3Resolution }}</span>
@@ -1252,7 +1253,7 @@
         </div>
         <p v-if="serviceConfigFormState.service_type === 'text'" class="field-hint">{{ tm.settings.creditTokenHint }}</p>
         <p v-if="serviceConfigFormState.service_type === 'text'" class="field-hint">{{ tm.settings.perplexityModelHint }}</p>
-        <label v-else class="field">
+        <label v-else-if="serviceConfigFormState.service_type !== 'detect'" class="field">
           <span class="field-label">{{ tm.settings.creditCost }}</span>
           <input v-model.number="serviceConfigFormState.credit_cost" class="input" type="number" min="0" step="1" />
         </label>
@@ -1901,12 +1902,14 @@ const serviceTypes = computed(() => [
   { type: 'image', label: tm.value.settings.serviceImage },
   { type: 'video', label: tm.value.settings.serviceVideo },
   { type: 'audio', label: tm.value.settings.serviceAudio },
+  { type: 'detect', label: tm.value.settings.serviceDetect },
 ])
 const providersByServiceType = {
   text: ['ali', 'deepseek', 'huohuo', 'gemini', 'minimax', 'openai', 'openrouter', 'volcengine'],
   image: ['ali', 'huohuo', 'gemini', 'minimax', 'openai', 'openrouter', 'vidu', 'volcengine', 'comfyui-t2i', 'comfyui-i2i'],
   video: ['ali', 'huohuo', 'gemini', 'minimax', 'minimax-h3', 'openai', 'openrouter', 'vidu', 'volcengine', 'comfyui-t2v', 'comfyui-i2v'],
   audio: ['ali', 'huohuo', 'gemini', 'minimax', 'openai', 'openrouter', 'volcengine'],
+  detect: ['zhuque'],
 }
 const providerLabelKeys = {
   ali: 'providerAli',
@@ -1920,6 +1923,7 @@ const providerLabelKeys = {
   volcengine: 'providerVolcengine',
   vidu: 'providerVidu',
   comfyui: 'providerComfyui',
+  zhuque: 'providerZhuque',
   'comfyui-t2i': 'providerComfyuiT2i',
   'comfyui-i2i': 'providerComfyuiI2i',
   'comfyui-t2v': 'providerComfyuiT2v',
@@ -1953,6 +1957,7 @@ const serviceTypeMeta = computed(() => ({
   image: { label: tm.value.settings.serviceMetaImageLabel, desc: tm.value.settings.serviceMetaImageDesc },
   video: { label: tm.value.settings.serviceMetaVideoLabel, desc: tm.value.settings.serviceMetaVideoDesc },
   audio: { label: tm.value.settings.serviceMetaAudioLabel, desc: tm.value.settings.serviceMetaAudioDesc },
+  detect: { label: tm.value.settings.serviceMetaDetectLabel, desc: tm.value.settings.serviceMetaDetectDesc },
 }))
 const providerPresetCatalog = computed(() => {
   const s = tm.value.settings
@@ -1985,6 +1990,9 @@ const providerPresetCatalog = computed(() => {
     },
     audio: {
       minimax: { label: s.minimaxOfficial, baseUrl: 'https://api.minimaxi.com', models: ['speech-2.8-hd'], creditCost: 5 },
+    },
+    detect: {
+      zhuque: { label: s.zhuqueOfficial, baseUrl: 'https://ai-gateway.edgeone.link/v1/providers/zhuque-text/classify', models: ['zhuque-text'], creditCost: 0 },
     },
   }
 })
@@ -2368,6 +2376,7 @@ function selectConfigsByServiceType(t) {
 function countActiveConfigsForType(t) { return selectConfigsByServiceType(t).filter(c => c.is_active).length }
 function formatModelListDisplay(m) { return Array.isArray(m) ? m.join(', ') : m || '—' }
 function formatBillingCreditCaption(c) {
+  if (c.service_type === 'detect') return ''
   if (c.service_type === 'text') {
     const unit = Number(c.credit_token_unit || 0)
     const cost = Number(c.credit_token_cost || 0)
@@ -2485,6 +2494,9 @@ function buildServiceConfigPayload() {
         ? { minimax_reasoning_split: serviceConfigFormState.minimax_reasoning_split !== false }
         : {}),
     }
+  }
+  if (serviceConfigFormState.service_type === 'detect') {
+    return { ...base, credit_cost: 0 }
   }
   const extra = {
     credit_cost: serviceConfigFormState.credit_cost || 0,

@@ -43,10 +43,14 @@ function brokenCoreVariant(na: string, nb: string): boolean {
   const probe = (short: string, long: string): boolean => {
     if (short.length < 10 || long.length < 10) return false
     const coreNeed = 6
-    for (let i = 0; i <= long.length - coreNeed; i++) {
+    if (long.length < coreNeed) return false
+    // 跳过句首对齐（i=0）：相邻两句同主语同动作起手（如都写「某某把袖口…」）是正常写法；
+    // 真正的拼缝残句通常是从另一句中间截断后重起（i>0 的共享核）。
+    for (let i = 1; i <= long.length - coreNeed; i++) {
       const sp = sharedPrefixLen(short, long.slice(i))
       if (sp < coreNeed) continue
       if (sp >= short.length) continue
+      if (i + sp >= long.length) continue
       if (short[sp] !== long[i + sp]) return true
     }
     return false

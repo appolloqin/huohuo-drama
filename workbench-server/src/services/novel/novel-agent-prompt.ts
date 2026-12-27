@@ -35,11 +35,12 @@ export async function buildNovelAgentSystem(
   const skills = loadAgentSkills(agentType, { skillKey: skillKey ?? null })
   const antiAi = novelAntiAiCoreFor(agentType)
   const parts = [base]
-  if (skills) parts.push('', skills)
   if (antiAi) parts.push('', antiAi)
   if (agentType === 'novel_chapter_writer') {
     parts.push('', WEBNOVEL_CHAPTER_PROSE_GUIDE, '', WEBNOVEL_STAT_FINGERPRINT_GUIDE)
   }
+  // Skill 放在代码合同之后，文风以 SKILL.md 为准
+  if (skills) parts.push('', skills)
   return await appendLessonsToPrompt(parts.join('\n'), agentType)
 }
 

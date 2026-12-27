@@ -16,6 +16,7 @@ import {
   HUMANIZE_TARGET_MIN,
   HUMANIZE_TARGET_MAX,
 } from '../novel/novel-detect-calib.js'
+import type { PlatformWindowReport } from '../novel/ai-detect-window.js'
 
 export type { ContinuityCheckResult }
 
@@ -70,6 +71,8 @@ export type EpisodeAiDetection = {
     perplexity?: number
   }>
   high_band_count?: number
+  /** 平台窗口模拟：约 240 字句末窗 + conf>0.50 判疑似 + 原始字符加权 ai_score */
+  platform_window?: PlatformWindowReport
   sampling?: {
     windows: Array<{
       label: string
@@ -215,6 +218,54 @@ function readEpisodeMetadataObject(raw: JsonColumnInput): Record<string, unknown
   return parseJsonColumnObject(raw)
 }
 
+function parsePlatformWindowReport(raw: unknown): PlatformWindowReport | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const src = raw as Record<string, unknown>
+  const aiScore = Number(src.ai_score)
+  const totalRaw = Number(src.total_raw_chars)
+  if (!Number.isFinite(aiScore) || !Number.isFinite(totalRaw)) return undefined
+  const threshold = Number.isFinite(Number(src.threshold)) ? Number(src.threshold) : 0.5
+  const windows = Array.isArray(src.windows)
+    ? src.windows
+      .filter((w: unknown) => w && typeof w === 'object')
+      .map((w) => {
+        const row = w as Record<string, unknown>
+        const conf = Math.min(1, Math.max(0, Number(row.conf) || 0))
+        const label: 'human' | 'suspected_ai' =
+          row.label === 'suspected_ai' || conf > threshold ? 'suspected_ai' : 'human'
+        return {
+          index: Number.isFinite(Number(row.index)) ? Number(row.index) : 0,
+          char_start: Number.isFinite(Number(row.char_start)) ? Number(row.char_start) : 0,
+          char_end: Number.isFinite(Number(row.char_end)) ? Number(row.char_end) : 0,
+          raw_chars: Number.isFinite(Number(row.raw_chars)) ? Math.max(0, Number(row.raw_chars)) : 0,
+          flat_len: Number.isFinite(Number(row.flat_len)) ? Math.max(0, Number(row.flat_len)) : 0,
+          tail: row.tail === true,
+          conf: Math.round(conf * 10000) / 10000,
+          label,
+        }
+      })
+    : []
+  const clampedAi = Math.min(100, Math.max(0, aiScore))
+  return {
+    window_chars: Number.isFinite(Number(src.window_chars))
+      ? Math.max(1, Math.round(Number(src.window_chars))) : 240,
+    threshold,
+    ai_score: Math.round(clampedAi * 100) / 100,
+    human_score: Number.isFinite(Number(src.human_score))
+      ? Math.min(100, Math.max(0, Number(src.human_score)))
+      : Math.round((100 - clampedAi) * 100) / 100,
+    suspected_raw_chars: Number.isFinite(Number(src.suspected_raw_chars))
+      ? Math.max(0, Number(src.suspected_raw_chars)) : 0,
+    total_raw_chars: Math.max(0, totalRaw),
+    windows_total: Number.isFinite(Number(src.windows_total))
+      ? Math.max(0, Math.round(Number(src.windows_total))) : windows.length,
+    suspected_windows: Number.isFinite(Number(src.suspected_windows))
+      ? Math.max(0, Math.round(Number(src.suspected_windows)))
+      : windows.filter((w) => w.label === 'suspected_ai').length,
+    windows,
+  }
+}
+
 function parseAiDetection(ai: unknown): EpisodeAiDetection | undefined {
   if (!ai || typeof ai !== 'object') return undefined
   const src = ai as Record<string, unknown>
@@ -302,6 +353,7 @@ function parseAiDetection(ai: unknown): EpisodeAiDetection | undefined {
     high_band_count: Number.isFinite(Number(src.high_band_count))
       ? Math.max(0, Math.round(Number(src.high_band_count)))
       : undefined,
+    platform_window: parsePlatformWindowReport(src.platform_window),
     segments: Array.isArray(src.segments)
       ? src.segments
         .filter((s: unknown) => s && typeof s === 'object')

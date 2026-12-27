@@ -1,13 +1,22 @@
 import { countNovelChars } from '../../common/novel/novel-char-limit.js'
+import { trimOuterChapterBlankLines } from '../../common/novel/novel-paragraph-format.js'
 import { buildHumanizeExcerptList } from '../../common/novel/novel-detect-excerpts.js'
 import {
   formatAiPatternHints,
   scanNovelAiPatterns,
 } from '../../common/novel/novel-ai-pattern-scan.js'
-import { chatCompletionText, type ChatMessage, type TextBillingContext } from './ai.js'
+import { chatCompletionText, getTextConfigForModelHint, getTextConfigWithModels, type ChatMessage, type TextBillingContext } from './ai.js'
 import { WEBNOVEL_HUMAN_PROSE_STYLE, WEBNOVEL_STAT_FINGERPRINT_GUIDE } from '../../agents/webnovel-prose-style.js'
 import { buildDehumanizerSystem, dehumanizerCompletionOptions } from './ai-dehumanizer-prompt.js'
 import { collectNameCoveredBigrams } from './ai-text-detection.js'
+import { formatAiLexiconRewriteHints } from '../../common/novel/ai-lexicon.js'
+import {
+  buildHumanizeSegmentPlan,
+  flatHumanizeLen,
+  splitHumanizeSegmentParagraphs,
+  type HumanizeParagraphRole,
+  type HumanizeSegmentPlan,
+} from '../../common/novel/novel-humanize-risk.js'
 
 function mergePatternDetectionHints(
   text: string,
@@ -51,12 +60,65 @@ export type HumanizeDetectionHint = {
     char_end?: number
   }>
   high_band_count?: number
+  /** 平台窗口模拟（约 260 原始字符句末窗 + conf>0.50 判疑似 + 原始字符加权） */
+  window_report?: {
+    window_chars?: number
+    threshold?: number
+    ai_score: number
+    human_score?: number
+    suspected_raw_chars?: number
+    total_raw_chars?: number
+    suspected_windows?: number
+    windows?: Array<{
+      index: number
+      char_start?: number
+      char_end?: number
+      raw_chars?: number
+      conf: number
+      label: string
+      text?: string
+    }>
+  }
 }
 
 function formatDetectionHints(hints?: HumanizeDetectionHint | null): string {
   if (!hints) return ''
   const lines: string[] = []
   if (hints.probability != null) lines.push(`AI 生成概率约 ${hints.probability}%`)
+  if (hints.window_report) {
+    const r = hints.window_report
+    const threshold = r.threshold ?? 0.5
+    const winChars = r.window_chars ?? 240
+    const human = r.human_score ?? Math.round((100 - r.ai_score) * 100) / 100
+    lines.push(
+      `平台窗口模拟（约 ${winChars} 字/窗，conf>${threshold} 判疑似，按原始字符加权）：疑似 AI ${r.ai_score}% · 人工特征 ${human}%`
+      + (r.suspected_windows != null ? ` · 疑似窗 ${r.suspected_windows} 个` : ''),
+    )
+    const suspectedWindows = (r.windows || [])
+      .filter((w) => w.label === 'suspected_ai' || w.conf > threshold)
+      .slice(0, 6)
+    for (const w of suspectedWindows) {
+      const snip = (w.text || '').replace(/\s+/g, ' ').slice(0, 90)
+      lines.push(
+        `- [疑似窗 #${w.index + 1} conf ${(Math.round(w.conf * 1000) / 10)}%${w.raw_chars != null ? ` ${w.raw_chars} 原始字` : ''}] ${snip}`,
+      )
+    }
+    const passingWindows = (r.windows || [])
+      .filter((w) => w.label !== 'suspected_ai' && w.conf <= threshold && (w.text || '').trim())
+      .slice(0, 8)
+    if (passingWindows.length) {
+      lines.push('通过窗（已过检，逐字保留勿改写）：')
+      for (const w of passingWindows) {
+        const snip = (w.text || '').replace(/\s+/g, ' ').slice(0, 120)
+        lines.push(`- [通过窗 #${w.index + 1} conf ${(Math.round(w.conf * 1000) / 10)}% 通过窗逐字保留] ${snip}`)
+      }
+    }
+    if (suspectedWindows.length) {
+      lines.push('窗口改写纪律（邻块平均模型）：接口返回的每窗 conf 是相邻两窗合并块的块分均值（p_i=(b_{i-1}+b_i)/2），改一窗会同时影响左右两个块。先解码块分、只改覆盖「与疑似窗相邻的热块」最多的窗；不要把所有贴线 human 窗（0.45~0.50）一起改写，通过窗保持原样。真正决定块分的是整段文字的分布与声口，不是字数/窗口边界；重点整块换掉短口令排比、工整对仗解释、结论式心理/金句、整齐问答与满段“说道”，换成具体动作、活人对白与半截碎念；篇幅自然接近（约 85%~115%）。验证可先用 3 窗块探针（前置/后置相邻各一窗）确认块分下降，再整章复检。')
+    } else if (r.ai_score <= 15) {
+      lines.push('窗口纪律：当前无高置信疑似窗，不要整章换腔，也无需锁字数；只改命中摘录邻域和仍有口令排比/对仗解释/结论式总结的句子，保留本来就自然的真人腔。块解码出的潜在热块只记录、不主动改写未造成疑似窗的段落。')
+    }
+  }
   if (hints.verdict) lines.push(`判定：${hints.verdict}`)
   if (hints.high_band_count != null) lines.push(`高危段数：${hints.high_band_count}`)
   if (hints.signals?.length) {
@@ -230,9 +292,20 @@ export function buildExcerptFirstHumanizeUser(
       signal_key: `segment_${s.band}`,
       text: (s.text || '').replace(/\s+/g, ' ').slice(0, 120),
     }))
+  const windowReport = hints?.window_report
+  const winThreshold = windowReport?.threshold ?? 0.5
+  const hotWindowItems = (windowReport?.windows || [])
+    .filter(w => (w.label === 'suspected_ai' || w.conf > winThreshold) && (w.text || '').trim())
+    .slice(0, 6)
+    .map(w => ({
+      signal_key: `platform_window_conf_${Math.round(w.conf * 100)}`,
+      text: (w.text || '').replace(/\s+/g, ' ').slice(0, 120),
+    }))
   const mergedItems = [
+    ...hotWindowItems,
     ...hotSegItems,
-    ...items.filter(it => !hotSegItems.some(h => h.text && it.text.includes(h.text.slice(0, 40)))),
+    ...items.filter(it => !hotWindowItems.some(h => h.text && it.text.includes(h.text.slice(0, 40)))
+      && !hotSegItems.some(h => h.text && it.text.includes(h.text.slice(0, 40)))),
   ].slice(0, 12)
   const title = opts?.title || '【专项·检测定点精修】'
   const pplHeavy = (hints?.signals?.find(s => s.key === 'perplexity')?.score ?? 0) >= 0.55
@@ -376,6 +449,176 @@ function buildPass4PerplexityUser(text: string, hints?: HumanizeDetectionHint | 
   })
 }
 
+/**
+ * 手动按钮整章改写：不走「只改摘录邻域」的保守范围，
+ * 否则站内分低（无摘录）时模型几乎原文输出，外部平台分不动。
+ */
+export function buildManualFullRewriteUser(
+  text: string,
+  _hints?: HumanizeDetectionHint | null,
+): string {
+  // 手动整章改写不吃站内统计提示：站内 15% 往往与外部平台判定脱节，
+  // 喂给模型只会把它往「刷统计维度」的方向引。
+  const srcChars = countNovelChars(text)
+  const minChars = Math.max(400, Math.round(srcChars * 0.85))
+  const maxChars = Math.max(minChars + 100, Math.round(srcChars * 1.15))
+  return [
+    '【手动·整章去 AI 味改写】',
+    '按系统提示里的要求，把下面这一章在原位改一遍：只消除 AI 腔，保留原文自然的句子与说话人顺序，情节/人物/数字/专名/对白信息/章节钩子原样保留，不改原文事实。',
+    '内容指标（不锁字数/不锁段落）：段句按说话节奏自然参差，允许合理合并或拆分段落，但必须保持一个说话人一段、不把两个说话人的对白并进同一段（段内不得出现”“式相邻双引号）；重点拆掉连续短口令排比、工整对仗解释、先叙事后补结论/金句、每回合“某某说道/沉声道”整齐问答、段段等长；禁止新增北方土话/方言词与刻意儿化音（瞅、咋、啥、撂、搁、甭、忒、仨、呐、哩、呗、哟、胡噜、剜、支棱等）；对白自然穿插，不必硬凑固定比例；旁白只垫肢体动作、方位和结果，动作后不补解释，禁止微表情、工整对仗和连续比喻。心理活动用中文单引号‘……’整段包住，引号不跨段，禁止英文半角 \'；破折号最多一处且不接解释；停顿用“······”。',
+    `原文约 ${srcChars} 字，改写后大致 ${minChars}~${maxChars} 字（原文的 85%~115%，宁短勿注水，绝不靠硬拉长或凑字）。不要为了重写把原本自然的好句子也换掉，更不要把全章统一改成同一种土味/段子腔。不新增原文没有的情节或设定。`,
+    '口气自然、别做作：允许半截话、改口、重复强调，但别为了「像人」硬塞废话、堆怪词偏门词或抖机灵，不要刻意造单字段/拟声段或故意重复同义词。',
+    'AI 高频词三级处理：Tier-1（嘴角勾起/眼中闪过/目光/脸色/不易察觉/指节泛白/深吸一口气/淡淡地/平静地/猛地/僵住了/缓缓地说/声音不大/心中一凛/心中一动/不动声色/不可置信/不容置疑/仿佛/如同/像是/一丝/一抹/空气凝固/死寂/沉寂/行云流水/至关重要/不可估量/波涛汹涌/无法想象）在旁白出现即换当场动作、结果或人话，或直接删，禁止只换近义词；Tier-2（顿时/立刻/连忙/显然/似乎/确实/几乎/渐渐/十分/沉重/淡淡/此刻/恐怕/知道/觉得/意识到/感觉到/认为/不断/再次/以及/充满/坚定/一股/些许/有点/略微/瞬间/这一刻/一时之间/纯粹/显著/好像/像/看似/紧锁/果然）只在同一约 240 字窗口出现 4 个以上时清一轮，对白口语可留；Tier-3（发干/轰/炸开/闷响/闪烁/清冷/沸腾/扭曲/撕裂/漆黑/窒息/剧痛/冰凉/巨大/凝固）写实可留，只改抽象化用法。',
+    '按平台标准阅读格式输出：每段顶格单独成段（段首不要加全角/半角空格缩进），段与段之间空一行；对白用中文双引号“……”且不并进旁白。',
+    '只输出完整正文，不要标题、说明、思考过程或【变更记录】。',
+    ...(() => {
+      const lexHints = formatAiLexiconRewriteHints(text)
+      return lexHints.length
+        ? ['', '【AI高频词与约240字窗口预扫（改稿定位线索，不是分数预测）】', ...lexHints]
+        : []
+    })(),
+    '',
+    '【待重写正文】',
+    text,
+  ].join('\n')
+}
+
+function humanizeRoleLabel(role: HumanizeParagraphRole): string {
+  if (role === 'dialogue') return '对白'
+  if (role === 'monologue') return '心理'
+  if (role === 'mixed') return '对白+心理'
+  return '旁白'
+}
+
+function humanizeRoleDirective(role: HumanizeParagraphRole): string {
+  if (role === 'dialogue') return '保留说话人、信息与数字，换说法/语气；可短、可抢话、半截话，别照抄原句'
+  if (role === 'monologue') return '心理用中文单引号‘……’整段包住，改成当场算计/半截吐槽，删掉结论和格言腔'
+  if (role === 'mixed') return '对白与心理分清，心理用中文单引号‘……’在同一段内闭合'
+  return '旁白只留动作、方位、物件、结果；能当面说的改成对白或半截对白'
+}
+
+/** 手动定点精修/病窗重写：只允许改给定片段，输出只含该片段 */
+export function buildManualSegmentRewriteUser(
+  segment: string,
+  opts?: {
+    before?: string
+    after?: string
+    /** 病窗整窗换结构模式（只改结构风险窗）：逐段预算 + 定向换结构 + 段号输出 */
+    structural?: boolean
+    /** 风险信号对应的定向要求（通用规则，不含章节专名） */
+    hints?: string[]
+    /** 上一次改写被拒收的原因，供本次避开 */
+    feedback?: string
+    /** 调用方已算好的逐段计划（不传则内部计算） */
+    plan?: HumanizeSegmentPlan
+  },
+): string {
+  const before = (opts?.before || '').trim().slice(-160)
+  const after = (opts?.after || '').trim().slice(0, 160)
+  const hints = (opts?.hints || []).map(h => h.trim()).filter(Boolean)
+  if (opts?.structural) {
+    const plan = opts.plan ?? buildHumanizeSegmentPlan(segment)
+    const allHints = [...new Set([...hints, ...plan.paragraphs.flatMap(p => p.hints)])]
+    return [
+      '【手动·病窗整窗换结构改写】',
+      `下面【待改写片段】是结构风险集中的窗口（约 260 原始字符一窗），属于容易被外部检测判疑似的区域。只改这一段、只输出这一段；按下面的结构指令一次写到位。窗口只决定改哪里，不决定怎么得分，真正要换掉的是窗内的 AI 结构和腔调。外部检测把相邻两窗拼成块打分、窗分只是相邻块分均值：改这一窗会同时影响左右两个块，改完这一窗就停，不要顺手改通过区。`,
+      '',
+      '【生成硬指标（必须同时满足）】',
+      `1. 段落：按原文段序输出，共 ${plan.paragraphCount} 段，不调换顺序。输出一行一段，段首写「@段号 」（如「@1 改写后的第1段」），段号对应【逐段改写指令】与【待改写片段】的段落顺序。`,
+      `2. 篇幅：自然接近原文即可，整体大致 ${plan.minChars}~${plan.maxChars} 字（约 85%~115%）；逐段不必等字数，禁止为凑字数硬塞废话或硬删信息，禁止把句子拧成别扭的长短来对数字。检测看的是内容和结构，不是字数或窗口切点。`,
+      '3. 必须真换结构（防照抄）：除人名、地名、数字、固定称呼外，不要保留原文连续 8 个汉字以上；每段都要换句序、换开头、换主语，或把旁白改成对白/动作；只换几个近义词、保留原句不算改写。',
+      '4. 情节、人物、对白里的信息、数字、专名、动作结果全部保留；不新增原文没有的设定、背景、解释，不删冲突。',
+      '5. 病理结构必须整块拆掉：连续三句以上同结构短口令/排比/四字垛（“……的站前头，……跟上，……挨紧，……不许露”这类）；工整对仗的解释/教学腔（“正面A，它扛得住；可一旦B，它就废了”这类）；先摆事实再补结论/格言/心理总结（“这才是要练的”“……才是它的命门”这类）；每段都挂“某某说道/沉声道/低声道”的整齐问答。把口令拆进具体动作、半截对白和旁人反应；把解释改成当场顶撞、抢话或人物自己的算计；把结论改成没说完的念头或一个动作。',
+      '6. 同时禁用：段末金句与总结升华、连续比喻、微表情与动作后解释（眼中闪过、嘴角勾起、目光、脸色、不易察觉、指节泛白、深吸一口气、仿佛、一丝、一抹、死寂、心中一凛等）。',
+      '7. 对白用干净自然的普通话口语，可短、可抢话、可半截话；禁止新增北方土话/方言词/刻意儿化音（瞅、咋、啥、撂、搁、甭、忒、仨、呐、哩、呗、哟、胡噜、剜、支棱等）；禁止为像人硬塞怪词、碎句、拟声段。',
+      '8. 标点与排版：对白用中文双引号“……”；心理活动用中文单引号‘……’整段包住、不跨段；禁止英文半角 \'；破折号最多一处且不接解释；停顿用“······”；一行一段、行首顶格。',
+      '9. 只输出改写后的片段正文：每段一行，不要标题、段号说明、序号解释、markdown 或【变更记录】。',
+      '',
+      '【逐段改写指令（第 n 段 = 【待改写片段】第 n 段）】',
+      ...plan.paragraphs.map((p) => {
+        const must = p.hints.length ? `；段内必须：${p.hints.join('；')}` : ''
+        return `第${p.index + 1}段｜原文约 ${p.sourceChars} 字 → 建议 ${p.minChars}~${p.maxChars} 字（自然表达优先，不必凑字）｜${humanizeRoleLabel(p.role)}｜${humanizeRoleDirective(p.role)}${must}`
+      }),
+      ...(allHints.length ? ['', '【本窗命中的高风险结构（逐条消除）】', ...allHints.map(h => `- ${h}`)] : []),
+      ...(opts.feedback ? [`【上一次改写的具体问题（本次生成时直接避开）】${opts.feedback}`] : []),
+      ...(before ? [`【前文参考（只读，不要输出、不要改写）】\n${before}`] : []),
+      ...(after ? [`【后文参考（只读，不要输出、不要改写）】\n${after}`] : []),
+      '【待改写片段】',
+      segment,
+    ].join('\n')
+  }
+  const srcChars = flatHumanizeLen(segment)
+  const paragraphCount = splitHumanizeSegmentParagraphs(segment).length
+  const minChars = Math.max(20, Math.round(srcChars * 0.85))
+  const maxChars = Math.max(minChars + 4, Math.round(srcChars * 1.15))
+  return [
+    '【手动·片段定点去 AI 味】',
+    `只改写下面【待改写片段】这一小段，原位改写，不改情节与信息。原文约 ${srcChars} 字、${paragraphCount} 段；改写后约 ${minChars}~${maxChars} 字，段落可自然小幅调整（约 85%~115%），不必凑字数，也不要为对齐字数硬删信息。检测看内容和结构，不靠字数或窗口位置。`,
+    '保留片段里本来就自然的句子与语气，只改有 AI 腔的地方；不要整段换腔。若片段里出现连续短口令排比、工整对仗解释、先叙事后补结论/金句、每回合“某某说道/沉声道”整齐问答，要整块换结构，不要只换近义词。',
+    '禁止新增土话/方言词/儿化音（瞅、咋、啥、撂、搁、甭、忒、仨、呐、哩、呗、哟、胡噜、剜、支棱等）与怪词碎句；对白用干净自然的普通话口语。',
+    '对白用中文双引号“……”；心理活动用中文单引号‘……’整段包住、不跨段；禁止英文半角 \'；破折号最多一处且不接解释；停顿用“······”。',
+    '只输出改写后的片段正文，一行一段，不要标题、序号、说明或【变更记录】。',
+    ...(hints.length ? ['【本窗命中的高风险结构（逐条消除）】', ...hints.map(h => `- ${h}`)] : []),
+    ...(opts?.feedback ? [`【上一次改写被拒收（本次必须避开）】${opts.feedback}`] : []),
+    ...(before ? [`【前文参考（只读，不要输出、不要改写）】\n${before}`] : []),
+    ...(after ? [`【后文参考（只读，不要输出、不要改写）】\n${after}`] : []),
+    '【待改写片段】',
+    segment,
+  ].join('\n')
+}
+
+export type SegmentRepairTarget = {
+  /** 0 起段号（对应输出 @index+1） */
+  index: number
+  sourceParagraph: string
+  candidateParagraph: string
+  minChars: number
+  maxChars: number
+  hints: string[]
+  /** 问题一句话概括 */
+  issue: string
+  /** 具体修改要求 */
+  feedback: string
+}
+
+/** 生成后定向修复：只重写未达标的问题段，其余段不动（不整窗丢弃） */
+export function buildManualParagraphRepairUser(args: {
+  candidate: string
+  targets: SegmentRepairTarget[]
+  before?: string
+  after?: string
+}): string {
+  const before = (args.before || '').trim().slice(-160)
+  const after = (args.after || '').trim().slice(0, 160)
+  const lines: string[] = [
+    '【手动·病窗段落定点修复】',
+    '上一版改写已经成形，但下面列出的段落没有达到要求。本次只重写这些段落；其它段落一个字都不要改，也不要输出。',
+    '',
+    '【必须修的问题段】',
+  ]
+  for (const t of args.targets) {
+    const n = t.index + 1
+    const hints = t.hints.length ? `；结构要求：${t.hints.join('；')}` : ''
+    lines.push(
+      `第${n}段｜原文 ${countNovelChars(t.sourceParagraph)} 字 → 写 ${t.minChars}~${t.maxChars} 字｜问题：${t.issue}`,
+      `  原文第${n}段：${t.sourceParagraph}`,
+      `  上一版第${n}段：${t.candidateParagraph}`,
+      `  本次要求：${t.feedback}${hints}；保留人物、数字、专名与对白信息；不得照抄原文连续 8 个汉字以上（人名、地名、数字、固定称呼除外）；不得新增方言土词或微表情套话。`,
+    )
+  }
+  lines.push(
+    '',
+    '【上一版完整片段（只读上下文，不要输出其它段）】',
+    args.candidate,
+    ...(before ? [``, '【前文参考（只读）】', before] : []),
+    ...(after ? [``, '【后文参考（只读）】', after] : []),
+    '',
+    '【输出格式】',
+    '只输出上面【必须修的问题段】的改写结果，一行一段，段首写「@段号 」，段号必须与上面一致（如「@3 改写后的第3段」）；不要输出其它段落、标题、序号说明或 markdown。',
+  )
+  return lines.join('\n')
+}
+
 function shouldRunPerplexityPass(hints?: HumanizeDetectionHint | null): boolean {
   return (hints?.probability ?? 0) >= 70
 }
@@ -486,31 +729,100 @@ export async function humanizeAiText(args: {
  * 调用方自行决定是否进入本轮（不套用 shouldRunDetectionPass）。
  */
 export async function humanizeAiTextDetectionPass(
-  args: { text: string; detection?: HumanizeDetectionHint | null; temperature?: number },
+  args: {
+    text: string
+    detection?: HumanizeDetectionHint | null
+    temperature?: number
+    /** excerpt=自动闭环定点精修；segment=手动定点手术只改一小段；full=手动按钮整章改写 */
+    mode?: 'excerpt' | 'segment' | 'full'
+    /** segment 模式下的前后只读上下文 */
+    segmentContext?: { before?: string; after?: string }
+    /** segment 模式：是否按「病窗整窗换结构」重写（锁字数、必须换结构） */
+    structural?: boolean
+    /** segment 模式：本窗命中的高风险结构对应的定向要求 */
+    segmentHints?: string[]
+    /** segment 模式：上一次被拒收的反馈 */
+    feedback?: string
+    /** segment 模式：调用方已算好的逐段预算/指令计划 */
+    plan?: HumanizeSegmentPlan
+    /** segment 模式：生成后只重写未达标的问题段（不整窗丢弃） */
+    repair?: {
+      candidate: string
+      targets: SegmentRepairTarget[]
+    }
+  },
   billing?: TextBillingContext,
 ): Promise<{ content: string; char_count: number }> {
-  const trimmed = args.text.trim()
+  const trimmed = trimOuterChapterBlankLines(args.text)
   if (!trimmed) throw new Error('请输入待改写正文')
   if (countNovelChars(trimmed) > MAX_HUMANIZE_CHARS) {
     throw new Error(`正文过长，单次改写不超过 ${MAX_HUMANIZE_CHARS} 字`)
   }
 
+  const full = args.mode === 'full'
+  const segment = args.mode === 'segment'
+  const manual = full || segment
   const detection = mergePatternDetectionHints(trimmed, args.detection)
-  const system = await buildDehumanizerSystem()
+  const system = await buildDehumanizerSystem(
+    segment ? { segmentRewrite: true } : { fullRewrite: full },
+  )
   const charCount = countNovelChars(trimmed)
-  const tokenCeiling = Math.min(16384, Math.max(2048, Math.round(charCount * 2.2)))
+  // 手动改写：deepseek-flash 会大量照抄原句、分数几乎不动；
+  // 优先用 kimi-k3（能真正换腔重写），未配置时回退最高优先级文本配置。
+  let fullRewriteConfig: Awaited<ReturnType<typeof getTextConfigWithModels>>['cfg'] | undefined
+  if (manual) {
+    try {
+      const kimi = await getTextConfigForModelHint(/kimi-k3/i)
+      fullRewriteConfig = kimi?.cfg ?? (await getTextConfigWithModels()).cfg
+    } catch {
+      fullRewriteConfig = undefined
+    }
+  }
+  // kimi-k3 思考常开（无法 disabled）：8192 曾被思考吃光，正文写到 2207 字就被 length 截断；
+  // 整章重写至少给 16384，随原文字数放大，上限 32768；片段精修给小额度即可。
+  const repairChars = args.repair
+    ? args.repair.targets.reduce((a, t) => a + countNovelChars(t.sourceParagraph), 0)
+    : 0
+  // 片段/修复调用按实际要写的正文字数估算；kimi-k3 思考会再吃一截，所以下限给足
+  const segmentOutChars = args.repair ? Math.max(120, repairChars) : charCount
+  const tokenCeiling = full
+    ? Math.min(32768, Math.max(16384, Math.round(charCount * 4.5)))
+    : segment
+      ? Math.min(16384, Math.max(args.structural ? 8192 : 4096, Math.round(segmentOutChars * 4.5)))
+      : Math.min(16384, Math.max(2048, Math.round(charCount * 2.2)))
   const pplHeavy = (detection?.signals?.find(s => s.key === 'perplexity')?.score ?? 0) >= 0.55
     || (detection?.probability ?? 0) >= 70
     || (detection?.perplexity != null && detection.perplexity > 0 && detection.perplexity < 3)
-  const options = await dehumanizerCompletionOptions({
+  const baseOptions = await dehumanizerCompletionOptions({
     maxTokens: tokenCeiling,
-    // PPL 极低时再升温，否则 ±1 句改写几乎拉不动困惑度
-    temperature: args.temperature ?? (pplHeavy ? 0.95 : 0.55),
+    // 手动重写用高一档温度增加词汇与句式变异；片段精修不要太飞，保持上下文口吻；
+    // 自动精修在 PPL 极低时才升温，避免小幅精修改飞。
+    temperature: args.temperature ?? (full ? 1.15 : segment ? 0.95 : (pplHeavy ? 0.95 : 0.55)),
+    // 截断稿（finish=length）在 AI 层抛错并重试抬额度；不能静默落库半章
+    ...(manual ? { enableThinking: false, rejectTruncated: true } : {}),
   })
+  const options = fullRewriteConfig ? { ...baseOptions, config: fullRewriteConfig } : baseOptions
+  const userContent = full
+    ? buildManualFullRewriteUser(trimmed, detection)
+    : segment
+      ? args.repair
+        ? buildManualParagraphRepairUser({
+            candidate: args.repair.candidate,
+            targets: args.repair.targets,
+            ...args.segmentContext,
+          })
+        : buildManualSegmentRewriteUser(trimmed, {
+            ...args.segmentContext,
+            structural: args.structural,
+            hints: args.segmentHints,
+            feedback: args.feedback,
+            plan: args.plan,
+          })
+      : buildDetectionPassUser(trimmed, detection)
   const content = await runPass(
     [
       { role: 'system', content: system },
-      { role: 'user', content: buildDetectionPassUser(trimmed, detection) },
+      { role: 'user', content: userContent },
     ],
     options,
     billing,

@@ -3,6 +3,13 @@
  * 蒸馏自 oh-story story-deslop 的 blocking/advisory 类别，供审稿与去 AI 味注入建议。
  */
 
+import {
+  scanAiLexicon,
+  scanAiLexiconWindow,
+  summarizeLexiconHits,
+} from './ai-lexicon.js'
+import { splitPlatformWindows } from './ai-detect-window.js'
+
 export type AiPatternSeverity = 'blocking' | 'advisory'
 export type AiPatternClass =
   | 'not-is-comparison'
@@ -14,6 +21,8 @@ export type AiPatternClass =
   | 'stock-reaction-tic'
   | 'micro-action-tic'
   | 'formulaic-parallelism'
+  | 'ai_lexicon_tier1'
+  | 'ai_lexicon_tier2_cluster'
 
 export type AiPatternFinding = {
   severity: AiPatternSeverity
@@ -217,6 +226,40 @@ export function scanNovelAiPatterns(text: string): AiPatternScanResult {
     findings,
     4,
   )
+
+  // AI 高频词三级表：Tier-1 旁白出现即处理；Tier-2 按约 240 字窗口集群才报
+  {
+    const lex = scanAiLexicon(prose, { narrationOnly: true })
+    const tier1Words = summarizeLexiconHits(lex.hits.filter((h) => h.tier === 1))
+    for (const w of tier1Words.slice(0, 6)) {
+      pushFinding(findings, {
+        severity: 'advisory',
+        class: 'ai_lexicon_tier1',
+        excerpt: `${w.word}×${w.count}`,
+        advice: `AI 高频词 Tier-1（${w.group}）：换当场动作/结果/人话或删，勿只换近义词`,
+      })
+    }
+  }
+  {
+    let clusterReported = 0
+    for (const w of splitPlatformWindows(prose)) {
+      if (clusterReported >= 4) break
+      const scan = scanAiLexiconWindow(w.flat_text)
+      if (scan.t2 < 4) continue
+      const t2Words = scan.summary
+        .filter((s) => s.tier === 2)
+        .slice(0, 5)
+        .map((s) => `${s.word}×${s.count}`)
+        .join('、')
+      pushFinding(findings, {
+        severity: 'advisory',
+        class: 'ai_lexicon_tier2_cluster',
+        excerpt: `约${w.flat_len}字窗：${t2Words}`.slice(0, 80),
+        advice: `约 240 字窗口内 Tier-2 虚词/程度词/心理直述集群 ${scan.t2} 个：按上下文淡出或改具体动作，对白口语可留`,
+      })
+      clusterReported += 1
+    }
+  }
 
   // 去重：同类同摘录只留一条
   const seen = new Set<string>()
