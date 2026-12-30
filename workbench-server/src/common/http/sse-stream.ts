@@ -4,20 +4,27 @@ import { chatCompletionStream, getTextConfig, sanitizeModelCreativeOutput, type 
 import { isUsableNovelCreativeOutput } from '../novel/novel-creative-output.js'
 import { chargeTextUsage, resolveTokenUsage } from '../../services/credits/credits.js'
 
-export async function sseResponse(c: Context, run: (send: (payload: Record<string, unknown>) => void) => Promise<void>) {
+export async function sseResponse(
+  c: Context,
+  run: (send: (payload: Record<string, unknown>) => void) => Promise<void>,
+  opts?: { onClose?: () => void },
+) {
   const encoder = new TextEncoder()
   const stream = new ReadableStream({
     async start(controller) {
+      let closed = false
       const send = (payload: Record<string, unknown>) => {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+        if (closed) return
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+        } catch {
+          // 客户端刷新/断线导致流关闭：不再写入，但后台生成流程继续跑完并落库
+          closed = true
+        }
       }
       // 整段 SSE 周期心跳（含初稿思考静默、润色/审校）；防代理空闲断开
       const heartbeat = setInterval(() => {
-        try {
-          send({ heartbeat: true })
-        } catch {
-          /* stream already closed */
-        }
+        send({ heartbeat: true })
       }, 12_000)
       try {
         await run(send)
@@ -25,7 +32,17 @@ export async function sseResponse(c: Context, run: (send: (payload: Record<strin
         send({ error: err?.message || '生成失败' })
       } finally {
         clearInterval(heartbeat)
-        controller.close()
+        closed = true
+        try {
+          controller.close()
+        } catch {
+          /* stream already closed */
+        }
+        try {
+          opts?.onClose?.()
+        } catch {
+          /* ignore */
+        }
       }
     },
   })
@@ -83,6 +100,7 @@ export async function streamChatCompletionWithPolish(
     billing?: TextBillingContext,
     notify?: (payload: Record<string, unknown>) => void,
   ) => Promise<Record<string, unknown> | void>,
+  hooks?: { onClose?: () => void },
 ) {
   return sseResponse(c, async (send) => {
     send({ started: true, status: '正在生成初稿…' })
@@ -144,5 +162,5 @@ export async function streamChatCompletionWithPolish(
       send({ content: polished, status: '完成' })
     }
     send({ done: true })
-  })
+  }, hooks)
 }

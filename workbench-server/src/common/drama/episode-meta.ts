@@ -20,6 +20,48 @@ import type { PlatformWindowReport } from '../novel/ai-detect-window.js'
 
 export type { ContinuityCheckResult }
 
+/** 朱雀判定下仍不合格（非人工）的分段，供下次去 AI 味继续定点处理 */
+export type ZhuqueHumanizeRemainingItem = {
+  /** 朱雀分段序号（1 起） */
+  index: number
+  /** 保存时正文中的原始字符区间（左闭右开）；正文改写后可能失效，匹配时以 text 为准 */
+  char_start: number
+  char_end: number
+  label: 'human' | 'ai' | 'suspected_ai'
+  conf: number
+  /** 相邻块分最大值（邻块平均解码；0~1），仅作诊断 */
+  block_conf?: number
+  /** 该段原文摘录（用于下次点击时优先定位继续修改） */
+  text?: string
+  reason?: string
+}
+
+/** 去 AI 味后的朱雀官方检测摘要（人工/AI/疑似 AI 占比 + 未合格项） */
+export type ZhuqueHumanizeSummary = {
+  ratio_confidence: number
+  softmax_confidence: number
+  labels_ratio: {
+    human: number
+    ai: number
+    suspected_ai: number
+  }
+  risk_segment_count: number
+  segment_count: number
+  /** 本次改写后仍不合格（label != human）的分段；下次点击去 AI 味优先继续修改 */
+  remaining: ZhuqueHumanizeRemainingItem[]
+  remaining_count: number
+  /** 改前基线（有改写时用于对照） */
+  baseline_ratio_confidence?: number
+  baseline_labels_ratio?: {
+    human: number
+    ai: number
+    suspected_ai: number
+  }
+  attempts?: number
+  accepted?: number
+  checked_at?: string
+}
+
 export type EpisodeAiDetection = {
   probability: number
   confidence: 'low' | 'medium' | 'high'
@@ -56,6 +98,8 @@ export type EpisodeAiDetection = {
   humanize_passed?: boolean
   humanize_target?: number
   humanize_warning?: string
+  /** 朱雀官方检测摘要：人工/AI/疑似 AI 占比 + 本次仍未合格的分段（手动去 AI 味写入） */
+  zhuque_detection?: ZhuqueHumanizeSummary
   same_family_detect?: boolean
   ai_detect_warning?: string
   writing_model?: string
@@ -266,6 +310,80 @@ function parsePlatformWindowReport(raw: unknown): PlatformWindowReport | undefin
   }
 }
 
+function parseZhuqueHumanizeSummary(raw: unknown): ZhuqueHumanizeSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const src = raw as Record<string, unknown>
+  const ratio = Number(src.ratio_confidence)
+  if (!Number.isFinite(ratio)) return undefined
+  const clamp01 = (v: unknown) => {
+    const n = Number(v)
+    return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0
+  }
+  const lr = src.labels_ratio && typeof src.labels_ratio === 'object'
+    ? src.labels_ratio as Record<string, unknown>
+    : {}
+  const labels_ratio = {
+    human: clamp01(lr.human),
+    ai: clamp01(lr.ai),
+    suspected_ai: clamp01(lr.suspected_ai),
+  }
+  const baselineLr = src.baseline_labels_ratio && typeof src.baseline_labels_ratio === 'object'
+    ? src.baseline_labels_ratio as Record<string, unknown>
+    : null
+  const remaining: ZhuqueHumanizeRemainingItem[] = Array.isArray(src.remaining)
+    ? src.remaining
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
+      .map((item, idx) => {
+        const labelRaw = item.label
+        const label: ZhuqueHumanizeRemainingItem['label'] =
+          labelRaw === 'human' || labelRaw === 'ai' || labelRaw === 'suspected_ai'
+            ? labelRaw
+            : 'suspected_ai'
+        return {
+          index: Number.isFinite(Number(item.index)) ? Math.max(1, Math.round(Number(item.index))) : idx + 1,
+          char_start: Number.isFinite(Number(item.char_start)) ? Math.max(0, Math.round(Number(item.char_start))) : 0,
+          char_end: Number.isFinite(Number(item.char_end)) ? Math.max(0, Math.round(Number(item.char_end))) : 0,
+          label,
+          conf: clamp01(item.conf),
+          ...(item.block_conf != null && Number.isFinite(Number(item.block_conf))
+            ? { block_conf: clamp01(item.block_conf) }
+            : {}),
+          ...(typeof item.text === 'string' && item.text.trim() ? { text: item.text } : {}),
+          ...(typeof item.reason === 'string' && item.reason.trim() ? { reason: item.reason } : {}),
+        }
+      })
+      .filter(item => item.label !== 'human')
+    : []
+  return {
+    ratio_confidence: clamp01(ratio),
+    softmax_confidence: clamp01(src.softmax_confidence),
+    labels_ratio,
+    risk_segment_count: Number.isFinite(Number(src.risk_segment_count))
+      ? Math.max(0, Math.round(Number(src.risk_segment_count))) : 0,
+    segment_count: Number.isFinite(Number(src.segment_count))
+      ? Math.max(0, Math.round(Number(src.segment_count))) : 0,
+    remaining,
+    remaining_count: remaining.length,
+    ...(Number.isFinite(Number(src.baseline_ratio_confidence))
+      ? { baseline_ratio_confidence: clamp01(src.baseline_ratio_confidence) }
+      : {}),
+    ...(baselineLr
+      ? {
+          baseline_labels_ratio: {
+            human: clamp01(baselineLr.human),
+            ai: clamp01(baselineLr.ai),
+            suspected_ai: clamp01(baselineLr.suspected_ai),
+          },
+        }
+      : {}),
+    ...(Number.isFinite(Number(src.attempts))
+      ? { attempts: Math.max(0, Math.round(Number(src.attempts))) } : {}),
+    ...(Number.isFinite(Number(src.accepted))
+      ? { accepted: Math.max(0, Math.round(Number(src.accepted))) } : {}),
+    ...(typeof src.checked_at === 'string' && src.checked_at ? { checked_at: src.checked_at } : {}),
+  }
+}
+
 function parseAiDetection(ai: unknown): EpisodeAiDetection | undefined {
   if (!ai || typeof ai !== 'object') return undefined
   const src = ai as Record<string, unknown>
@@ -344,6 +462,7 @@ function parseAiDetection(ai: unknown): EpisodeAiDetection | undefined {
     humanize_warning: typeof src.humanize_warning === 'string' && src.humanize_warning.trim()
       ? src.humanize_warning.trim()
       : undefined,
+    zhuque_detection: parseZhuqueHumanizeSummary(src.zhuque_detection),
     same_family_detect: typeof src.same_family_detect === 'boolean' ? src.same_family_detect : undefined,
     ai_detect_warning: typeof src.ai_detect_warning === 'string' && src.ai_detect_warning.trim()
       ? src.ai_detect_warning.trim()

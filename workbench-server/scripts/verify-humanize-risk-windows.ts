@@ -15,6 +15,7 @@ import {
   parseLabeledSegmentRewrite,
 } from '../src/services/novel/novel-chapter-ai-humanize-hook.js'
 import {
+  buildManualFullRewriteUser,
   buildManualParagraphRepairUser,
   buildManualSegmentRewriteUser,
 } from '../src/services/ai/ai-dehumanizer.js'
@@ -168,6 +169,31 @@ const repairPrompt = buildManualParagraphRepairUser({
 assert(repairPrompt.includes('@段号') && repairPrompt.includes('第3段'), 'repair prompt must target exact paragraph labels')
 assert(repairPrompt.includes('上一版第3段') && repairPrompt.includes('原文第3段'), 'repair prompt must show source/current paragraph')
 assert(repairPrompt.includes('本段写长了'), 'repair prompt must explain the failing requirement')
+
+// —— 不得把旁白编成新对白（第五章实测：旁白段被强制「改成对白」后出现原文没有的假台词） ——
+const narrationOnly = '赵铁柱蹲在旁边，旧甲洗得发白，铁枪靠在腿边，他捏块粗布顺着枪杆来回蹭。'
+const fabricated = '赵铁柱蹲在旁边，低声道：“少爷，我这条命是你爹给的。”'
+const invented = diagnoseStructuralSegmentRewrite({ source: narrationOnly, paragraphs: [fabricated] })
+assert(
+  !invented.ok && invented.issues.some(i => i.reason === 'invented_dialogue'),
+  'narration paragraph must not be rewritten into new dialogue',
+)
+const inventedSeg = checkHumanizeSegmentRewrite({ rewritten: fabricated, source: narrationOnly, structural: true })
+assert(
+  !inventedSeg.ok && inventedSeg.reason.startsWith('segment:invented_dialogue'),
+  'segment rewrite must reject dialogue invented from a quote-free source',
+)
+assert(
+  !isHumanizeRewriteUsable('他低声道：“新加的台词。”', '他蹲在墙角擦枪。').ok,
+  'usable guard must reject dialogue invented from a quote-free source',
+)
+const narrationSegmentPrompt = buildManualSegmentRewriteUser(narrationOnly, { structural: true })
+assert(narrationSegmentPrompt.includes('严禁新增原文没有的对白'), 'segment prompt must ban invented dialogue')
+assert(!narrationSegmentPrompt.includes('改成对白或半截对白'), 'narration directive must not push narration into invented dialogue')
+const fullPromptGuard = buildManualFullRewriteUser('正'.repeat(3200))
+assert(fullPromptGuard.includes('严禁新增原文没有的对白'), 'full prompt must ban invented dialogue')
+assert(fullPromptGuard.includes('不得复述第二遍'), 'full prompt must ban repeated dialogue/info')
+assert(describeHumanizeRiskReasons(['narration_wall:0.00']).join('').includes('不得把旁白改写成原文没有的新台词'), 'narration_wall hint must not force invented dialogue')
 
 // —— 原文自带单引号旧伤时，不得把所有候选稿一律拒收（按相对新增判定） ——
 const preInjured = '‘这话对。\n接下来说。' + '有人问起这桩旧事怎么处理，管事把账册合上放到案角。'.repeat(8)

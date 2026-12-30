@@ -227,6 +227,54 @@ const edgeCheck = parseZhuqueBlockProbeConfs([0.4567, 0.4567], 2)
 assert(edgeCheck.ok && edgeCheck.blockConfs[0] === 0.4567, '2-window probe must read single block from p1')
 const changedLengthProbe = buildZhuqueBlockProbe(probeWindows, 3, probeWindows[3]!.text + '多写一段。')
 assert(changedLengthProbe.ok && !changedLengthProbe.probe.lengthMatched, 'length change must be flagged')
+// 首窗 2 窗探针 = 单变量精确测试：替换 W1 后探针必须是「新 W1' + 原 W2」，且只覆盖 B1
+const edgeReplace = buildZhuqueBlockProbe(probeWindows, 0, '首窗候选'.padEnd(260, '文'))
+assert(edgeReplace.ok && edgeReplace.probe.windowCount === 2 && edgeReplace.probe.coversBlocks.join(',') === '0', 'first-window probe covers only B1')
+assert(edgeReplace.ok && edgeReplace.probe.text === '首窗候选'.padEnd(260, '文') + probeWindows[1]!.text, 'first-window probe must keep neighbor W2 verbatim')
+
+// —— 5.6 c60（100.00% 人工）：全窗 human + 潜在热块原样保留，计划必须无目标窗（停手）——
+const c60Confs = [0.3861, 0.3723, 0.3252, 0.1657, 0.1429, 0.4655, 0.4406, 0.4317, 0.4817, 0.2963]
+const c60Segments = c60Confs.map((conf, i) => ({
+  conf,
+  position: [i * 260, (i + 1) * 260] as [number, number],
+}))
+const c60Decoded = decodeZhuqueBlocks(c60Segments)
+assert(c60Decoded.ok, `c60 segments must decode: ${c60Decoded.reason}`)
+assert(c60Decoded.residual <= 0.0002, `c60 residual too large: ${c60Decoded.residual}`)
+assert(c60Decoded.windows.every(w => w.conf <= 0.5), 'c60 windows must all be human (100% human)')
+const c60Plan = selectZhuqueBlockTargets(c60Decoded, { blockThreshold: 0.45, maxWindows: 4 })
+assert(c60Plan.consistent, 'c60 block plan must be consistent')
+assert(c60Plan.suspectedWindows.length === 0, 'c60 must have zero suspected windows (100% human)')
+assert(c60Plan.hotBlocks.length === 0, 'c60 must have zero hot blocks adjacent to suspected windows')
+assert(c60Plan.targets.length === 0, 'c60 all-human chapter must stop rewriting (no target windows)')
+assert(
+  c60Plan.latentHotBlocks.map(b => b.index).join(',') === '5,7',
+  `c60 latent hot blocks must stay B6/B8 and be left untouched: ${c60Plan.latentHotBlocks.map(b => b.index).join(',')}`,
+)
+
+// —— 5.7 改写优先级：先改朱雀标为 AI（label=1）的段，再改疑似 AI（label=2）——
+// 块分 b=[0.2,0.55,0.52,0.85] ⇒ 窗 conf=[0.2,0.375,0.535,0.685,0.85]，W5 为 AI 标签
+const prioritySegments = [0.2, 0.375, 0.535, 0.685, 0.85].map((conf, i) => ({
+  conf,
+  position: [i * 260, (i + 1) * 260] as [number, number],
+  label: i === 4 ? 1 : conf > 0.5 ? 2 : 0,
+  label_name: i === 4 ? 'ai' : conf > 0.5 ? 'suspected_ai' : 'human',
+}))
+const priorityDecoded = decodeZhuqueBlocks(prioritySegments)
+assert(priorityDecoded.ok, `priority segments must decode: ${priorityDecoded.reason}`)
+assert(priorityDecoded.windows[4]?.labelName === 'ai', 'W5 must decode as AI-labeled window')
+const priorityPlan = selectZhuqueBlockTargets(priorityDecoded, { blockThreshold: 0.45, maxWindows: 1 })
+assert(priorityPlan.aiWindows.join(',') === '4', `aiWindows must list W5, got ${priorityPlan.aiWindows}`)
+assert(
+  priorityPlan.targets.map(t => t.windowIndex).join(',') === '4',
+  `AI-labeled window must be rewritten before suspected ones, got ${priorityPlan.targets.map(t => t.windowIndex).join(',')}`,
+)
+assert(priorityPlan.targets[0]?.priority === 'ai', 'first target must carry ai priority')
+const priorityPlanAll = selectZhuqueBlockTargets(priorityDecoded, { blockThreshold: 0.45, maxWindows: 4 })
+assert(
+  priorityPlanAll.targets.some(t => t.windowIndex === 4 && t.priority === 'ai'),
+  `AI-labeled window must be included before suspected windows, got ${priorityPlanAll.targets.map(t => `${t.windowIndex}:${t.priority}`).join(',')}`,
+)
 
 // —— 6. 词表 JSON 与 docs 技能副本保持一致（防漂移）——
 const docsJson = path.resolve(process.cwd(), '../docs/ai-rate-detect/scripts/ai-lexicon.json')

@@ -131,10 +131,12 @@ app.post('/zhuque', async (c) => {
 
   logTaskStart('AiDetect', 'zhuque', { userId: user.id, chars: text.length })
   try {
-    const result = await detectTextWithZhuque(text, { isMerge })
+    // 朱雀接口调用失败（超时/网络/HTTP/返回异常）时自动回退本地同口径分类（local_fallback=true）
+    const result = await detectTextWithZhuque(text, { isMerge, localFallback: true })
     logTaskSuccess('AiDetect', 'zhuque', {
       risk: result.ratio_confidence,
       segments: result.segment_count,
+      localFallback: result.local_fallback === true,
     })
     return success(c, result)
   } catch (err: any) {
@@ -162,10 +164,11 @@ app.post('/zhuque/file', async (c) => {
     const buffer = await file.arrayBuffer()
     const relative = await saveUploadedFile(buffer, 'ai-detect-uploads', file.name)
     const absPath = resolveUploadedPath(relative)
-    const result = await detectTextFileWithZhuque(absPath, file.name, { isMerge })
+    const result = await detectTextFileWithZhuque(absPath, file.name, { isMerge, localFallback: true })
     logTaskSuccess('AiDetect', 'zhuque_file', {
       risk: result.ratio_confidence,
       source: result.source_name,
+      localFallback: result.local_fallback === true,
     })
     return success(c, result)
   } catch (err: any) {

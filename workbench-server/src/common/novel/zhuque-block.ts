@@ -13,7 +13,16 @@
  * 因此：
  * - 改一窗会同时影响相邻两个块；只看窗 conf 会选错改写位置；
  * - 用 3 窗探针（W_{k-1} + W_k' + W_{k+1}）可一次直接读出左右两个新块分 b_{k-1}' 与 b_k'
- *   （返回 p[0]=b_{k-1}'、p[2]=b_k'），不必整章盲测。
+ *   （返回 p[0]=b_{k-1}'、p[2]=b_k'），不必整章盲测；
+ * - 首/尾窗只被一个块打分，2 窗探针（目标窗' + 相邻通过窗逐字不变）就是单变量精确测试；
+ *   只剩 1 个疑似窗（常见是首窗 W1）时优先走这条路径，不要动相邻通过窗。
+ *
+ * 通用诊断（2026-12-27 c60 归纳）：
+ * - 对照探针：把目标窗换成已知人工/同章通过窗的等长文本，块分大降 ⇒ 相邻窗干净、热因在目标窗；
+ * - 成分交叉探针：旧叙述+新心理段 / 新叙述+旧心理段分别测，定位驱动项（实测主体叙述句法才是主因，
+ *   心理段/标点不是开关）；
+ * - 有效候选看新块分 <=0.45 且明显低于旧块（成功改写常见 0.04~0.39），不是刚过 0.50；
+ * - 全窗 human（ratio_confidence=0）即 100% 人工，只剩不挨疑似窗的潜在热块时停手不动。
  *
  * 注意：探针要能精确对位，替换窗需保持与原子窗相同的原始字符数（只作为探针的对照条件，
  * 等长本身不是得分手段）；若候选窗长度改变，整章会按新长度重切窗口，必须整章重测。
@@ -21,12 +30,19 @@
 
 export const ZHUQUE_WINDOW_SUSPECTED_THRESHOLD = 0.5
 export const ZHUQUE_HOT_BLOCK_THRESHOLD = 0.45
+/** label 缺失时用 conf 推断高置信 AI 窗（与本地同口径分类的 AI 线一致） */
+export const ZHUQUE_AI_WINDOW_THRESHOLD = 0.8
 const DECODE_RESIDUAL_TOLERANCE = 0.02
+
+export type ZhuqueWindowLabel = 'human' | 'ai' | 'suspected_ai'
 
 export type ZhuqueBlockInputSegment = {
   conf: number
   position?: [number, number] | null
   text?: string
+  /** 朱雀逐窗标签：0 人工 / 1 AI / 2 疑似 AI；缺省时按 conf 推断 */
+  label?: number | null
+  label_name?: string | null
 }
 
 export type ZhuqueBlockWindow = {
@@ -34,6 +50,8 @@ export type ZhuqueBlockWindow = {
   conf: number
   rawStart: number
   rawEnd: number
+  /** 逐窗标签（去 AI 味按「先 AI、后疑似」排序改写的依据） */
+  labelName: ZhuqueWindowLabel
 }
 
 export type ZhuqueBlockScore = {
@@ -63,6 +81,24 @@ function round4(v: number): number {
 function clamp01(v: number): number {
   if (!Number.isFinite(v)) return 0
   return Math.max(0, Math.min(1, v))
+}
+
+function resolveWindowLabel(
+  seg: ZhuqueBlockInputSegment,
+  conf: number,
+  suspectedThreshold: number,
+): ZhuqueWindowLabel {
+  const name = typeof seg.label_name === 'string' ? seg.label_name : ''
+  if (name === 'ai' || seg.label === 1) return 'ai'
+  if (name === 'suspected_ai' || name === 'suspected' || seg.label === 2) return 'suspected_ai'
+  // 正式结果里的 human（label 0）但 conf 高于 suspected 阈值时，以 conf 为准仍记疑似
+  if (name === 'human' || seg.label === 0) {
+    return conf > suspectedThreshold ? 'suspected_ai' : 'human'
+  }
+  // 无标签（离线测试/旧数据）：按 conf 推断
+  if (conf >= ZHUQUE_AI_WINDOW_THRESHOLD) return 'ai'
+  if (conf > suspectedThreshold) return 'suspected_ai'
+  return 'human'
 }
 
 /**
@@ -95,11 +131,13 @@ export function decodeZhuqueBlocks(
     if (i > 0 && Math.abs(start - windows[i - 1]!.rawEnd) > 1) {
       return empty(`non_contiguous_position:${i}`)
     }
+    const conf = round4(clamp01(Number(segs[i]!.conf)))
     windows.push({
       index: i,
-      conf: round4(clamp01(Number(segs[i]!.conf))),
+      conf,
       rawStart: Math.max(0, Math.round(start)),
       rawEnd: Math.max(0, Math.round(end)),
+      labelName: resolveWindowLabel(segs[i]!, conf, ZHUQUE_WINDOW_SUSPECTED_THRESHOLD),
     })
   }
 
@@ -158,8 +196,10 @@ export type ZhuqueBlockTarget = {
   rawStart: number
   rawEnd: number
   conf: number
-  /** 该窗当前是否被判疑似（conf > windowThreshold） */
+  /** 该窗当前是否被判疑似（conf > windowThreshold，或标签为非 human） */
   suspected: boolean
+  /** 改写优先级：ai=朱雀高置信 AI 段；suspected=疑似 AI 段；hot=为消除热块被顺带选中的邻窗 */
+  priority: 'ai' | 'suspected' | 'hot'
   /** 改写该窗会覆盖到的热块（块号） */
   coversBlocks: number[]
   coversBlockConfs: number[]
@@ -169,6 +209,8 @@ export type ZhuqueBlockTargetPlan = {
   consistent: boolean
   reason?: string
   suspectedWindows: number[]
+  /** 被朱雀直接判为 ai（label=1）的窗口号 */
+  aiWindows: number[]
   /** 与疑似窗相邻、且块分 >= blockThreshold 的块（必须处理，才能让疑似窗落线） */
   hotBlocks: ZhuqueBlockScore[]
   /** 不挨着疑似窗、但块分 >= blockThreshold 的潜在热块（先记录不强制改） */
@@ -181,8 +223,11 @@ export type ZhuqueBlockTargetPlan = {
  * 选出「为消除当前疑似窗」必须改写的窗口（通用贪心覆盖，不绑词句/篇目）：
  * 1. 只看与疑似窗相邻的块，块分 >= blockThreshold 的记为热块；
  * 2. 每个候选窗会同时覆盖左右两个块（改 W_j 影响 B_{j-1}、B_j）；
- * 3. 贪心选能覆盖最多未覆盖热块的窗，最少改动；不碰与热块无关的通过窗；
+ * 3. **优先级：先改朱雀标为 AI（label=1）的窗口/热块，再改疑似 AI（label=2）**；
+ *    同一优先级内贪心选能覆盖最多未覆盖热块的窗，最少改动，不碰与热块无关的通过窗；
  * 4. 不在疑似窗邻域的贴线 human 窗（conf 0.45~0.50）不在目标里——解码后它们的相邻块并不热。
+ * 5. 若无任何疑似窗（全窗 human = 100% 人工），targets 为空、潜在热块只记录：调用方应停止改写，
+ *    不要动通过区或潜在热块（否则可能把相邻通过窗的平均分顶红）。
  */
 export function selectZhuqueBlockTargets(
   decode: ZhuqueBlockDecodeResult,
@@ -199,6 +244,7 @@ export function selectZhuqueBlockTargets(
     consistent: decode.ok,
     reason: decode.reason,
     suspectedWindows: [],
+    aiWindows: [],
     hotBlocks: [],
     latentHotBlocks: [],
     targets: [],
@@ -206,9 +252,14 @@ export function selectZhuqueBlockTargets(
   }
   if (!decode.ok || !decode.blocks.length) return base
 
-  const suspected = decode.windows
-    .filter(w => w.conf > windowThreshold)
+  const aiWindows = decode.windows
+    .filter(w => w.labelName === 'ai')
     .map(w => w.index)
+  const aiSet = new Set(aiWindows)
+  const suspected = decode.windows
+    .filter(w => w.conf > windowThreshold || w.labelName !== 'human')
+    .map(w => w.index)
+  const suspectedSet = new Set(suspected)
   const contributing = new Set<number>()
   for (const i of suspected) {
     if (i - 1 >= 0 && i - 1 < decode.blocks.length) contributing.add(i - 1)
@@ -222,45 +273,73 @@ export function selectZhuqueBlockTargets(
   const latentHotBlocks = decode.blocks
     .filter(b => !hotIndexes.has(b.index) && b.conf >= blockThreshold)
 
-  // 贪心覆盖：每窗覆盖 B_{j-1}, B_j
-  const uncovered = new Set(hotIndexes)
-  const chosen: number[] = []
-  const coversOf = (j: number): number[] => {
+  // 与 AI 窗口（label=1）相邻的热块：第一优先级；其余热块（疑似 AI 邻域）第二优先级
+  const aiHotIndexes = new Set<number>()
+  for (const k of hotIndexes) {
+    const block = decode.blocks[k]!
+    if (aiSet.has(block.windowIndexes[0]) || aiSet.has(block.windowIndexes[1])) aiHotIndexes.add(k)
+  }
+  const suspectedHotIndexes = new Set<number>()
+  for (const k of hotIndexes) {
+    if (!aiHotIndexes.has(k)) suspectedHotIndexes.add(k)
+  }
+
+  // 贪心覆盖：每窗覆盖 B_{j-1}, B_j；AI 窗口 > 疑似窗口 > 邻接通过窗
+  const coversAllOf = (j: number): number[] => {
     const out: number[] = []
     if (hotIndexes.has(j - 1)) out.push(j - 1)
     if (hotIndexes.has(j)) out.push(j)
     return out
   }
-  const maxWindowIndex = decode.windows.length - 1
-  while (uncovered.size && chosen.length < maxWindows) {
-    let best: { j: number; gain: number; suspected: boolean } | null = null
-    for (let j = 0; j <= maxWindowIndex; j++) {
-      if (chosen.includes(j)) continue
-      const covers = coversOf(j).filter(k => uncovered.has(k))
-      if (!covers.length) continue
-      const isSuspected = suspected.includes(j)
-      if (
-        !best
-        || covers.length > best.gain
-        || (covers.length === best.gain && isSuspected && !best.suspected)
-      ) {
-        best = { j, gain: covers.length, suspected: isSuspected }
+  const windowRank = (j: number): number => (aiSet.has(j) ? 0 : suspectedSet.has(j) ? 1 : 2)
+  const chosen: number[] = []
+  const covered = new Set<number>()
+  const pickFrom = (targetHot: Set<number>) => {
+    const uncovered = new Set([...targetHot].filter(k => !covered.has(k)))
+    while (uncovered.size && chosen.length < maxWindows) {
+      let best: { j: number; rank: number; gain: number; conf: number } | null = null
+      for (let j = 0; j < decode.windows.length; j++) {
+        if (chosen.includes(j)) continue
+        const covers = coversAllOf(j).filter(k => uncovered.has(k))
+        if (!covers.length) continue
+        const rank = windowRank(j)
+        const conf = decode.windows[j]!.conf
+        if (
+          !best
+          || rank < best.rank
+          || (rank === best.rank && covers.length > best.gain)
+          || (rank === best.rank && covers.length === best.gain && conf > best.conf)
+          || (rank === best.rank && covers.length === best.gain && conf === best.conf && j < best.j)
+        ) {
+          best = { j, rank, gain: covers.length, conf }
+        }
+      }
+      if (!best) break
+      chosen.push(best.j)
+      for (const k of coversAllOf(best.j)) {
+        covered.add(k)
+        uncovered.delete(k)
       }
     }
-    if (!best) break
-    chosen.push(best.j)
-    for (const k of coversOf(best.j)) uncovered.delete(k)
   }
+  // 先把 AI 段邻域热块改掉，再用剩余名额处理疑似 AI 热块
+  pickFrom(aiHotIndexes)
+  pickFrom(suspectedHotIndexes)
+
   chosen.sort((a, b) => a - b)
   const targets: ZhuqueBlockTarget[] = chosen.map((j) => {
     const w = decode.windows[j]!
-    const covers = coversOf(j)
+    const covers = coversAllOf(j)
+    const priority: ZhuqueBlockTarget['priority'] = aiSet.has(j)
+      ? 'ai'
+      : suspectedSet.has(j) ? 'suspected' : 'hot'
     return {
       windowIndex: j,
       rawStart: w.rawStart,
       rawEnd: w.rawEnd,
       conf: w.conf,
-      suspected: suspected.includes(j),
+      suspected: suspectedSet.has(j),
+      priority,
       coversBlocks: covers,
       coversBlockConfs: covers.map(k => decode.blocks[k]!.conf),
     }
@@ -268,6 +347,7 @@ export function selectZhuqueBlockTargets(
   return {
     ...base,
     suspectedWindows: suspected,
+    aiWindows,
     hotBlocks,
     latentHotBlocks,
     targets,

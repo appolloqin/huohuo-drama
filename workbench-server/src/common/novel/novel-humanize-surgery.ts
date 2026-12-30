@@ -138,12 +138,8 @@ export function countInnerMonologueQuoteIssues(text: string): number {
       issues += 1
       continue
     }
-    // 收引号后紧跟零散内容、却没有新开引号：多半是把心理旁白和下一段旁白粘反了
-    const firstClose = line.indexOf('’')
-    if (firstClose >= 0 && opens === 1 && firstClose < line.length - 1) {
-      const tail = line.slice(firstClose + 1).trim()
-      if (tail && !/^[。！？…”」』]/.test(tail)) issues += 1
-    }
+    // 闭合后的收引号可以正常接旁白（如「‘……。’他低头看了一眼。」），
+    // 不能把这种常见连载写法误判成引号错位；跨段/未闭合已由上面的成对校验覆盖。
   }
   return issues
 }
@@ -162,14 +158,8 @@ export function validateInnerMonologueQuotes(text: string): { ok: true } | { ok:
     if (line.startsWith('’') || line.endsWith('‘')) {
       return { ok: false, reason: 'misplaced_inner_quote' }
     }
-    // 收引号后紧跟零散内容、却没有新开引号：多半是把心理旁白和下一段旁白粘反了
-    const firstClose = line.indexOf('’')
-    if (firstClose >= 0 && opens === 1 && firstClose < line.length - 1) {
-      const tail = line.slice(firstClose + 1).trim()
-      if (tail && !/^[。！？…”」』]/.test(tail)) {
-        return { ok: false, reason: 'misplaced_inner_quote_tail' }
-      }
-    }
+    // 闭合后的收引号可以正常接旁白（如「‘……。’他低头看了一眼。」），
+    // 不能把这种常见连载写法误判成引号错位；跨段/未闭合已由上面的成对校验覆盖。
   }
   return { ok: true }
 }
@@ -277,6 +267,11 @@ export function planHumanizeSurgery(
     maxRiskWindows?: number
     /** 可由调用方传入已扫描的风险窗（便于日志/测试）；不传则内部扫描 */
     riskWindows?: HumanizeRiskWindow[]
+    /**
+     * 已有明确疑似片段时，即使片段覆盖率高或篇章较短也仍按片段改写（spans），
+     * 不退回整章重写——避免把整章正文再一次全部塞给模型。
+     */
+    preferSpans?: boolean
   },
 ): HumanizeSurgeryPlan {
   const src = String(text || '').replace(/\r\n?/g, '\n')
@@ -350,12 +345,12 @@ export function planHumanizeSurgery(
   const coveredFlat = spans.reduce((a, s) => a + s.text.replace(/\s+/g, '').length, 0)
   const coverage = flatTotal > 0 ? coveredFlat / flatTotal : 0
   const maxCoverage = opts?.maxCoverage ?? 0.55
-  if (coverage > maxCoverage) {
+  if (!opts?.preferSpans && coverage > maxCoverage) {
     return { kind: 'full', reason: `suspected_coverage:${Math.round(coverage * 100)}%` }
   }
   if (!spans.length) return { kind: 'full', reason: 'no_span' }
-  // 全文太短（<600 字）时切窗没有意义，直接整章重写
-  if (flatTotal < 600) return { kind: 'full', reason: `short_chapter:${flatTotal}` }
+  // 全文太短（<600 字）时切窗没有意义，直接整章重写；preferSpans 时仍按已定位片段改
+  if (!opts?.preferSpans && flatTotal < 600) return { kind: 'full', reason: `short_chapter:${flatTotal}` }
   const reasons = [...new Set(spans.map(s => s.reason))]
   return {
     kind: 'spans',

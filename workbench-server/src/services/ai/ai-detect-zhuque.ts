@@ -14,8 +14,10 @@
 import fs from 'fs'
 import path from 'path'
 import { countNovelChars } from '../../common/novel/novel-char-limit.js'
+import { logTaskWarn } from '../../common/task/task-logger.js'
 import * as aiServiceConfigsRepo from '../../db/repos/ai-service-configs/index.js'
 import { extractTextFromFile, isSupportedTextFile } from './ai-detect-document.js'
+import { classifyTextLocallyAsZhuque } from './ai-detect-zhuque-local.js'
 import {
   ZHUQUE_CLASSIFY_URL,
   ZHUQUE_DEFAULT_MODEL,
@@ -88,6 +90,10 @@ export type ZhuqueDetectResult = {
   elapsed_ms: number
   analysis_note?: string
   msg?: string
+  /** true 表示朱雀接口调用失败后走了本地同口径启发式分类（非官方结果） */
+  local_fallback?: boolean
+  /** 触发本地回退的远程错误信息 */
+  fallback_reason?: string
 }
 
 export type ZhuqueFileDetectResult = ZhuqueDetectResult & {
@@ -407,30 +413,65 @@ export function collectZhuqueRiskRawSpans(
   return spans
 }
 
+export type ZhuqueDetectCallOptions = {
+  isMerge?: boolean
+  config?: ZhuqueRuntimeConfig
+  /**
+   * 远程调用失败（超时/网络/HTTP 错误/返回异常）时，回退到本地同口径启发式分类，
+   * 输出与官方响应完全同形的 ZhuqueDetectResult（local_fallback=true）。
+   * 默认 false：保持原有「失败即抛错」契约；未配置/缺 Key/空文本仍按配置/参数错误抛出。
+   */
+  localFallback?: boolean
+}
+
+/** 本地回退不应吞掉的错误：配置缺失/缺 Key/空输入属于参数或配置问题，不是远程调用失败 */
+function shouldSkipLocalFallback(message: string): boolean {
+  return /未配置|API Key|请输入待检测文本/.test(message)
+}
+
 export async function detectTextWithZhuque(
   text: string,
-  opts?: { isMerge?: boolean; config?: ZhuqueRuntimeConfig },
+  opts?: ZhuqueDetectCallOptions,
 ): Promise<ZhuqueDetectResult> {
   const { text: content, note } = clampZhuqueText(text)
   const isMerge = opts?.isMerge === true
   const cfg = await requireZhuqueConfig(opts?.config)
   const startedAt = Date.now()
-  const raw = await callZhuqueClassify(content, isMerge, cfg)
-  const elapsed = Date.now() - startedAt
-  const result = normalizeZhuqueApiResponse(raw, {
-    text_chars: countNovelChars(content),
-    is_merge: isMerge,
-    elapsed_ms: elapsed,
-  })
-  if (note) result.analysis_note = note
-  return result
+  try {
+    const raw = await callZhuqueClassify(content, isMerge, cfg)
+    const elapsed = Date.now() - startedAt
+    const result = normalizeZhuqueApiResponse(raw, {
+      text_chars: countNovelChars(content),
+      is_merge: isMerge,
+      elapsed_ms: elapsed,
+    })
+    if (note) result.analysis_note = note
+    return result
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
+    if (!opts?.localFallback || shouldSkipLocalFallback(reason)) throw err
+    const elapsed = Date.now() - startedAt
+    logTaskWarn('AiDetect', 'zhuque-local-fallback', {
+      reason: reason.slice(0, 200),
+      chars: countNovelChars(content),
+      isMerge,
+      elapsed_ms: elapsed,
+    })
+    const local = classifyTextLocallyAsZhuque(content, {
+      isMerge,
+      elapsedMs: elapsed,
+      reason,
+    })
+    if (note) local.analysis_note = `${local.analysis_note}；${note}`
+    return local
+  }
 }
 
 /** 文件上传：提取正文后提交朱雀检测（支持 txt/md/pdf/docx 等，同文件检测口径） */
 export async function detectTextFileWithZhuque(
   absPath: string,
   originalName: string,
-  opts?: { isMerge?: boolean; config?: ZhuqueRuntimeConfig },
+  opts?: ZhuqueDetectCallOptions,
 ): Promise<ZhuqueFileDetectResult> {
   const ext = path.extname(originalName).toLowerCase()
   if (!isSupportedTextFile(ext)) {

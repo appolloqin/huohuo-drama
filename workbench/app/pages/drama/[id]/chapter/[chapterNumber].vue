@@ -350,6 +350,16 @@
           />
           <div v-if="streamWaiting || (chapterBusy && streamStatusText)" class="stream-waiting">{{ streamStatusText || tm.novel.streamWaiting }}</div>
           <div class="editor-foot">
+            <span v-if="zhuqueHumanize" class="editor-zhuque-summary">
+              {{ tx(tm.novel.aiDetectZhuqueInline, {
+                human: formatZhuquePercent(zhuqueHumanize.labels_ratio.human),
+                ai: formatZhuquePercent(zhuqueHumanize.labels_ratio.ai),
+                suspected: formatZhuquePercent(zhuqueHumanize.labels_ratio.suspected_ai),
+              }) }}
+              <template v-if="zhuqueHumanize.remaining_count">
+                · {{ tx(tm.novel.aiDetectZhuqueInlineRemaining, { n: zhuqueHumanize.remaining_count }) }}
+              </template>
+            </span>
             <span class="editor-word-count">{{ tx(tm.novel.chapterWordCount, { n: formatNovelWords(charCount) }) }}</span>
           </div>
         </div>
@@ -390,6 +400,47 @@
             <p class="ai-detect-score-value">{{ aiDetectionResult.probability }}%</p>
             <p class="ai-detect-verdict">{{ aiVerdictLabel }}</p>
             <p class="ai-detect-confidence">{{ aiConfidenceLabel }}</p>
+          </div>
+          <div v-if="zhuqueHumanize" class="ai-detect-zhuque">
+            <p class="ai-detect-method">{{ tm.novel.aiDetectZhuqueTitle }}</p>
+            <div class="ai-detect-metrics">
+              <div class="ai-detect-metric">
+                <span class="ai-detect-metric-label">{{ tm.aiDetectHub.zhuqueLabelHuman }}</span>
+                <span class="ai-detect-metric-value">{{ formatZhuquePercent(zhuqueHumanize.labels_ratio.human) }}</span>
+              </div>
+              <div class="ai-detect-metric">
+                <span class="ai-detect-metric-label">{{ tm.aiDetectHub.zhuqueLabelAi }}</span>
+                <span class="ai-detect-metric-value">{{ formatZhuquePercent(zhuqueHumanize.labels_ratio.ai) }}</span>
+              </div>
+              <div class="ai-detect-metric">
+                <span class="ai-detect-metric-label">{{ tm.aiDetectHub.zhuqueLabelSuspected }}</span>
+                <span class="ai-detect-metric-value">{{ formatZhuquePercent(zhuqueHumanize.labels_ratio.suspected_ai) }}</span>
+              </div>
+            </div>
+            <p class="ai-detect-method">
+              {{ tx(tm.novel.aiDetectZhuqueRisk, {
+                ratio: formatZhuquePercent(zhuqueHumanize.ratio_confidence),
+                softmax: formatZhuquePercent(zhuqueHumanize.softmax_confidence),
+              }) }}
+            </p>
+            <p v-if="zhuqueHumanize.remaining_count" class="ai-detect-stale">
+              {{ tx(tm.novel.aiDetectZhuqueRemaining, { n: zhuqueHumanize.remaining_count }) }}
+            </p>
+            <p v-else class="ai-detect-humanize">{{ tm.novel.aiDetectZhuqueAllHuman }}</p>
+            <ul v-if="zhuqueHumanize.remaining?.length" class="ai-segment-list">
+              <li
+                v-for="item in zhuqueHumanize.remaining"
+                :key="item.index"
+                class="ai-segment-item"
+                :class="item.label === 'ai' ? 'band-ai' : 'band-suspected'"
+              >
+                <div class="ai-segment-head">
+                  <span>#{{ item.index }} · {{ item.label === 'ai' ? tm.aiDetectHub.zhuqueSegAi : tm.aiDetectHub.zhuqueSegSuspected }}</span>
+                  <span>{{ formatZhuquePercent(item.conf) }}</span>
+                </div>
+                <p v-if="item.text" class="ai-segment-text">{{ item.text }}</p>
+              </li>
+            </ul>
           </div>
           <p v-if="aiDetectionResult.needs_review" class="ai-detect-stale">{{ tm.aiDetectHub.needsReviewBanner }}</p>
           <p v-if="aiCoverageChipText" class="ai-detect-coverage-chip">{{ aiCoverageChipText }}</p>
@@ -679,6 +730,11 @@ const GENERATION_MODE_KEY = 'huohuo_novel_generation_mode'
 const generationMode = ref('stream')
 const streamWaiting = ref(false)
 const streamStatusText = ref('')
+/** 刷新后从服务端恢复的后台任务类型（'continue' | 'generate' | 'rewrite' | 'humanize'） */
+const resumedTaskKind = ref(null)
+const editorDirty = ref(false)
+let chapterTaskPollTimer = null
+let chapterTaskPollChapterId = null
 const aiProbeRunning = ref(false)
 const aiDetectSheetOpen = ref(false)
 const reviewSheetOpen = ref(false)
@@ -893,6 +949,18 @@ const aiHotSegments = computed(() => {
   return segs.filter((s) => s?.band === 'suspected' || s?.band === 'ai')
 })
 
+const zhuqueHumanize = computed(() => (
+  aiDetectionResult.value?.zhuque_detection
+  || savedAiDetection.value?.zhuque_detection
+  || null
+))
+
+function formatZhuquePercent(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return '--'
+  return `${(n * 100).toFixed(2)}%`
+}
+
 const aiCoverageChipText = computed(() => {
   const c = aiDetectionResult.value?.coverage
   if (!c) return ''
@@ -931,6 +999,7 @@ function formatNovelWords(n) {
 
 function onEditorInput(e) {
   chapterBody.value = e.target.value
+  editorDirty.value = true
   lastContinuePos.value = -1
   markAiDetectionStale()
 }
@@ -946,8 +1015,110 @@ function setGenerationMode(mode) {
   if (import.meta.client) localStorage.setItem(GENERATION_MODE_KEY, mode)
 }
 
+// ── 章节后台任务恢复（刷新后保持按钮禁用态）──────────────────
+function setChapterTaskBusyFlag(kind, value) {
+  if (kind === 'continue') continuing.value = value
+  else if (kind === 'generate') generating.value = value
+  else if (kind === 'rewrite') rewriting.value = value
+  else if (kind === 'humanize') humanizing.value = value
+}
+
+function chapterTaskKindLabel(kind) {
+  const n = tm.value.novel
+  if (kind === 'continue') return n.continuing
+  if (kind === 'generate') return n.generating
+  if (kind === 'rewrite') return n.rewriting
+  if (kind === 'humanize') return n.humanizingChapter
+  return n.generating
+}
+
+function stopChapterTaskWatch() {
+  if (chapterTaskPollTimer) {
+    clearTimeout(chapterTaskPollTimer)
+    chapterTaskPollTimer = null
+  }
+  chapterTaskPollChapterId = null
+}
+
+function clearResumedChapterTask() {
+  if (!resumedTaskKind.value) return
+  setChapterTaskBusyFlag(resumedTaskKind.value, false)
+  resumedTaskKind.value = null
+  streamWaiting.value = false
+  streamStatusText.value = ''
+}
+
+function scheduleChapterTaskPoll(chapterId) {
+  if (chapterTaskPollTimer) clearTimeout(chapterTaskPollTimer)
+  chapterTaskPollTimer = setTimeout(() => { void pollChapterTask(chapterId) }, 3000)
+}
+
+async function pollChapterTask(chapterId) {
+  chapterTaskPollTimer = null
+  if (chapterTaskPollChapterId !== chapterId) return
+  let active = null
+  try {
+    const res = await novelAPI.getActiveChapterTask(chapterId)
+    active = res?.active || null
+  } catch {
+    // 网络抖动：继续轮询，避免误判任务已结束
+    if (chapterTaskPollChapterId === chapterId) scheduleChapterTaskPoll(chapterId)
+    return
+  }
+  if (chapterTaskPollChapterId !== chapterId) return
+  if (active) {
+    if (resumedTaskKind.value !== active.kind) {
+      const prev = resumedTaskKind.value
+      if (prev) setChapterTaskBusyFlag(prev, false)
+      resumedTaskKind.value = active.kind
+      setChapterTaskBusyFlag(active.kind, true)
+    }
+    streamWaiting.value = true
+    streamStatusText.value = chapterTaskKindLabel(active.kind)
+    scheduleChapterTaskPoll(chapterId)
+    return
+  }
+  // 后台任务已结束
+  chapterTaskPollChapterId = null
+  clearResumedChapterTask()
+  if (activeChapter.value?.id !== chapterId) return
+  if (!editorDirty.value) {
+    try {
+      await reloadChapterWorkbench()
+      toast.success(tm.value.novel.chapterTaskDone)
+    } catch (e) {
+      toast.error(e.message)
+    }
+  } else {
+    toast.info(tm.value.novel.chapterTaskDoneEditorDirty)
+  }
+}
+
+async function syncActiveChapterTask(chapterId) {
+  stopChapterTaskWatch()
+  clearResumedChapterTask()
+  if (!chapterId) return
+  let active = null
+  try {
+    const res = await novelAPI.getActiveChapterTask(chapterId)
+    active = res?.active || null
+  } catch {
+    return
+  }
+  if (!active) return
+  if (activeChapter.value?.id !== chapterId) return
+  resumedTaskKind.value = active.kind
+  setChapterTaskBusyFlag(active.kind, true)
+  streamWaiting.value = true
+  streamStatusText.value = chapterTaskKindLabel(active.kind)
+  chapterTaskPollChapterId = chapterId
+  scheduleChapterTaskPoll(chapterId)
+}
+
 // ── 数据加载与持久化 ─────────────────────────────────────────
 async function reloadChapterWorkbench() {
+  stopChapterTaskWatch()
+  clearResumedChapterTask()
   const drama = await dramaAPI.get(dramaId, { include_episodes: false, include_assets: false })
   if ((drama.project_type || drama.projectType) !== 'novel') {
     await navigateTo(`/drama/${dramaId}`)
@@ -965,6 +1136,7 @@ async function reloadChapterWorkbench() {
   const ep = await episodeAPI.get(epLite.id)
   activeChapter.value = ep
   chapterBody.value = stripNovelChangeRecord(ep.content || '')
+  editorDirty.value = false
   chapterTitle.value = resolveChapterTitle(ep)
   titleSaved.value = chapterTitle.value
   try {
@@ -986,6 +1158,9 @@ async function reloadChapterWorkbench() {
     const savedBrief = (brief.writing_brief || ep.script_content || ep.scriptContent || '').trim()
     generatePrompt.value = savedBrief || chapterOutline.value.trim()
     savedAiDetection.value = brief.ai_detection || null
+    // 刷新/切章后同步恢复已保存的检测结果（含朱雀人工/AI/疑似 AI 三档占比），
+    // 否则仅 savedAiDetection 有值而 aiDetectionResult 为空，底栏与弹窗的朱雀分值会像「临时值」一样刷新即消失。
+    aiDetectionResult.value = savedAiDetection.value ? { ...savedAiDetection.value } : null
     continuityCheck.value = brief.continuity_check || null
     chapterReview.value = brief.chapter_review || null
     if (brief.review_platform) reviewPlatform.value = brief.review_platform
@@ -996,6 +1171,7 @@ async function reloadChapterWorkbench() {
     hasBookOutline.value = !!bookOutline.trim()
     generatePrompt.value = chapterOutline.value.trim()
   }
+  await syncActiveChapterTask(ep.id)
 }
 
 function aiSuggestionLocation(item) {
@@ -1290,6 +1466,7 @@ async function persistChapterBody() {
   try {
     saving.value = true
     await episodeAPI.update(activeChapter.value.id, { content: chapterBody.value })
+    editorDirty.value = false
     // 正文清空后服务端会抹掉变更记录/21维等；同步清本地徽章，避免仍显示旧审校
     if (!chapterBody.value.trim()) {
       continuityCheck.value = null
@@ -1676,7 +1853,17 @@ async function enqueueChapterHumanize() {
     const next = stripNovelChangeRecord(res.content || '')
     if (next) chapterBody.value = next
     notifyAiHumanize(res.ai_detection, { clearIfMissing: true })
-    toast.success(tm.value.novel.toastHumanizeDone)
+    const zq = res.ai_detection?.zhuque_detection
+    if (zq?.labels_ratio) {
+      toast.success(tx(tm.value.novel.toastHumanizeDoneWithScores, {
+        human: formatZhuquePercent(zq.labels_ratio.human),
+        ai: formatZhuquePercent(zq.labels_ratio.ai),
+        suspected: formatZhuquePercent(zq.labels_ratio.suspected_ai),
+        remaining: zq.remaining_count ?? 0,
+      }))
+    } else {
+      toast.success(tm.value.novel.toastHumanizeDone)
+    }
   } catch (e) {
     chapterBody.value = bodyBackup
     toast.error(e.message)
@@ -1816,6 +2003,10 @@ watch(() => route.params.chapterNumber, async () => {
   } catch (e) {
     toast.error(e.message)
   }
+})
+
+onBeforeUnmount(() => {
+  stopChapterTaskWatch()
 })
 
 onMounted(async () => {
@@ -2485,10 +2676,16 @@ html[data-theme="dark"] .ai-detect-loading-overlay {
   display: flex;
   justify-content: flex-end;
   align-items: center;
+  gap: 12px;
   padding: 8px 14px;
   border-top: 1px solid var(--border);
   background: var(--bg-1, var(--bg-2));
   flex-shrink: 0;
+}
+.editor-zhuque-summary {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--text-2);
 }
 .editor-word-count {
   font-size: 12px;

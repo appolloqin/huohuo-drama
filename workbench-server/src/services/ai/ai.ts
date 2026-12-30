@@ -1528,6 +1528,108 @@ async function chatCompletionWithConfig(
   throw lastErr || new Error('模型未返回正文，请稍后重试')
 }
 
+/**
+ * 厂商限流 / 额度用尽 / 网关过载 / 瞬时网络故障：当前模型不可用时，
+ * 文本调用应自动切换到其他已启用的文本模型，而不是直接把整轮任务判失败。
+ */
+export function isTextProviderFallbackError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '')
+  if (isTransientNetworkError(err)) return true
+  return /rate[\s_-]?limit|too many requests|\b429\b|quota|insufficient|limit exceeded|exceeded your|capacity|overloaded|service unavailable|\b503\b|\b529\b|余额不足|额度|频率|超限|请求过于频繁|限流/i.test(msg)
+}
+
+/**
+ * 构造文本模型回退候选：首选当前配置，其次同配置行的其他模型，再按优先级尝试其余已启用文本配置与用户默认文本配置。
+ * 与首选配置相同的模型会去重，避免重复打同一个限流账号。
+ */
+export async function listTextModelFallbackConfigs(
+  preferred: AIConfig,
+  opts?: ConfigResolveOpts,
+): Promise<AIConfig[]> {
+  const out: AIConfig[] = []
+  const seen = new Set<string>()
+  const push = (cfg: AIConfig | null | undefined) => {
+    if (!cfg?.model) return
+    const key = `${cfg.provider}|${cfg.baseUrl}|${cfg.apiKey}|${cfg.model}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(cfg)
+  }
+  push(preferred)
+  try {
+    const rows = (await aiConfigsRepo.listServiceConfigsByType('text'))
+      .filter(r => r.isActive)
+      .sort((a, b) => (b.priority || 0) - (a.priority || 0))
+    for (const row of rows) {
+      const bundle = rowToTextConfigBundle(row)
+      const models = bundle.models.length ? bundle.models : [bundle.cfg.model]
+      for (const model of models) {
+        push({ ...bundle.cfg, model })
+      }
+    }
+  } catch {
+    /* 读取配置行失败时仍可用用户默认配置兜底 */
+  }
+  try {
+    const userCfg = await getTextConfig(opts)
+    push(userCfg)
+  } catch {
+    /* ignore */
+  }
+  return out
+}
+
+/**
+ * 文本调用统一入口（含模型回退）：首选模型限流/额度不足/过载/网络异常时自动切换其他已启用模型。
+ * 显式 fallback: false（如需要严格绑定单模型的逻辑）可关闭回退。
+ */
+async function chatCompletionWithFallback(
+  messages: ChatMessage[],
+  options: ChatCompletionOptions,
+  preferred: AIConfig,
+): Promise<string> {
+  const resolveOpts = options.billing
+    ? { userId: options.billing.userId, role: options.billing.role }
+    : undefined
+  try {
+    return await chatCompletionWithConfig(messages, options, preferred)
+  } catch (err) {
+    const firstErr = err instanceof Error ? err : new Error(String(err))
+    if (!isTextProviderFallbackError(firstErr)) throw firstErr
+    let candidates: AIConfig[] = []
+    try {
+      candidates = await listTextModelFallbackConfigs(preferred, resolveOpts)
+    } catch {
+      candidates = []
+    }
+    const sameAsPreferred = (c: AIConfig) =>
+      c.provider === preferred.provider
+      && c.baseUrl === preferred.baseUrl
+      && c.apiKey === preferred.apiKey
+      && c.model === preferred.model
+    const fallbacks = candidates.filter(c => !sameAsPreferred(c))
+    let lastErr = firstErr
+    for (const next of fallbacks) {
+      try {
+        logTaskWarn('AI', 'text-model-fallback', {
+          from: preferred.model,
+          fromProvider: preferred.provider,
+          to: next.model,
+          toProvider: next.provider,
+          reason: String(options.billing?.reason || ''),
+          error: lastErr.message.slice(0, 200),
+        })
+        return await chatCompletionWithConfig(messages, { ...options, config: next }, next)
+      } catch (err2) {
+        const e2 = err2 instanceof Error ? err2 : new Error(String(err2))
+        if (!isTextProviderFallbackError(e2)) throw e2
+        lastErr = e2
+      }
+    }
+    throw lastErr
+  }
+}
+
 export async function chatCompletionText(
   messages: ChatMessage[],
   options: ChatCompletionOptions = {},
@@ -1537,7 +1639,7 @@ export async function chatCompletionText(
     userId: options.billing.userId,
     role: options.billing.role,
   } : undefined)
-  return chatCompletionWithConfig(messages, options, cfg)
+  return chatCompletionWithFallback(messages, options, cfg)
 }
 
 /** 审/判类调用：启用 text_audit 时用审校模型，否则回退写作模型 */
@@ -1552,7 +1654,7 @@ export async function chatCompletionTextAudit(
   // 审校只要约定 JSON：禁止把 reasoning 叙事散文当「成功正文」交给下游
   // MiniMax-M3.1：审校/变更记录用 low，避免 max 思考拖过网关超时
   // response_format=json_object：降低「只写总因、不交 dimensions」概率
-  return chatCompletionWithConfig(messages, {
+  return chatCompletionWithFallback(messages, {
     ...options,
     salvageMode: 'json',
     responseFormatJsonObject: options.responseFormatJsonObject !== false,

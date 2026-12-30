@@ -69,7 +69,7 @@ function toRawRange(src: string, window: PlatformWindow): { rawStart: number; ra
   }
 }
 
-function splitClauses(flatText: string): string[] {
+export function splitClauses(flatText: string): string[] {
   return flatText
     .split(/[，。！？；：、\n]/)
     .map(s => s.replace(/[“”‘’「」『』\s]/g, ''))
@@ -84,7 +84,7 @@ function extractInnerMonologues(flatText: string): string[] {
   return out
 }
 
-function longestEqualLenRun(clauses: string[]): number {
+export function longestEqualLenRun(clauses: string[]): number {
   let max = 0
   let run = 1
   let prev = -1
@@ -105,7 +105,7 @@ function longestEqualLenRun(clauses: string[]): number {
   return max
 }
 
-function longestSameHeadRun(clauses: string[]): number {
+export function longestSameHeadRun(clauses: string[]): number {
   let max = 0
   let run = 1
   let prev = ''
@@ -172,8 +172,10 @@ function assessRiskCore(text: string, opts?: { paragraphMode?: boolean }): Human
   const monoLen = monologues.reduce((a, m) => a + m.length, 0)
   const dialogueRatio = text.length ? dialogueLen / text.length : 0
   const innerMonologueRatio = text.length ? monoLen / text.length : 0
-  // 段落级纯旁白墙：必须整段既无对白也无心理，且有足够长度（混合「动作+短对白」的段不算）
-  const narrationWallOk = !paragraphMode || (text.length >= 40 && dialogueLen === 0 && monoLen === 0)
+  // 段落级纯旁白墙：必须整段既无对白也无心理，且有足够长度（混合「动作+短对白」的段不算）。
+  // 段落模式下门槛提高到 90 字：50 字左右的正常动作/环境旁白不是「纯旁白铺陈」，
+  // 否则会被误判成病段、被逼着「把旁白改成对白」，反而逼出原文没有的假台词。
+  const narrationWallOk = !paragraphMode || (text.length >= 90 && dialogueLen === 0 && monoLen === 0)
   if (narrationWallOk && dialogueRatio < 0.15 && innerMonologueRatio < 0.15) {
     score += 2
     reasons.push(`narration_wall:${dialogueRatio.toFixed(2)}`)
@@ -362,7 +364,7 @@ export function describeHumanizeRiskReasons(reasons: string[]): string[] {
     } else if (r.startsWith('long_monologue')) {
       out.push('心理段落过长：拆成短念头和可见动作，别整段独白')
     } else if (r.startsWith('narration_wall')) {
-      out.push('纯旁白铺陈过多：把能当面说的信息改成对白，旁白只留动作、方位、物件、结果')
+      out.push('纯旁白铺陈过多：旁白只留动作、方位、物件、结果，删掉解释与铺陈；可用原文已有的对白或心理穿插推进，但不得把旁白改写成原文没有的新台词/新说话内容（原文没有对白就改成动作、环境或结果）')
     } else if (r.startsWith('simile_chain')) {
       out.push('连续比喻：删掉比喻链，改写成具体可见的动作/物件')
     } else if (r.startsWith('t1:') || r.startsWith('t2:')) {

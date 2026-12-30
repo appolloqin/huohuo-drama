@@ -210,6 +210,38 @@ export type NovelAiDetection = {
   humanize_passed?: boolean
   humanize_target?: number
   humanize_warning?: string
+  /** 朱雀官方检测摘要：人工/AI/疑似 AI 占比 + 本次仍未合格的分段 */
+  zhuque_detection?: {
+    ratio_confidence: number
+    softmax_confidence: number
+    labels_ratio: {
+      human: number
+      ai: number
+      suspected_ai: number
+    }
+    risk_segment_count: number
+    segment_count: number
+    remaining: Array<{
+      index: number
+      char_start: number
+      char_end: number
+      label: 'human' | 'ai' | 'suspected_ai'
+      conf: number
+      block_conf?: number
+      text?: string
+      reason?: string
+    }>
+    remaining_count: number
+    baseline_ratio_confidence?: number
+    baseline_labels_ratio?: {
+      human: number
+      ai: number
+      suspected_ai: number
+    }
+    attempts?: number
+    accepted?: number
+    checked_at?: string
+  }
   genre?: string
   engine_version?: string
   needs_review?: boolean
@@ -323,6 +355,9 @@ export type ZhuqueDetectResult = {
   elapsed_ms: number
   analysis_note?: string
   msg?: string
+  /** 朱雀接口调用失败后回退本地同口径分类时为 true（非官方结果） */
+  local_fallback?: boolean
+  fallback_reason?: string
 }
 
 export type ZhuqueFileDetectResult = ZhuqueDetectResult & {
@@ -806,6 +841,17 @@ export const novelAPI = {
     api.post<{ updated: number }>(`/novel/dramas/${dramaId}/sync-chapter-titles`, body ?? {}),
   createChapter: (dramaId: number, data?: { title?: string }) =>
     api.post(`/novel/dramas/${dramaId}/chapters`, data || {}),
+  getActiveChapterTask: (chapterId: number) =>
+    api.get<{
+      active: {
+        id: string
+        chapter_id: number
+        drama_id: number
+        user_id: number
+        kind: 'humanize' | 'generate' | 'rewrite' | 'continue'
+        started_at: string
+      } | null
+    }>(`/novel/chapters/${chapterId}/active-task`),
   getChapterBrief: (chapterId: number) =>
     api.get<{
       chapter_outline: string

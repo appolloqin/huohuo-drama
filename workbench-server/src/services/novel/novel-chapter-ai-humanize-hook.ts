@@ -24,6 +24,7 @@ import {
   resolveZhuqueConfig,
   type ZhuqueDetectResult,
 } from '../ai/ai-detect-zhuque.js'
+import { classifyTextLocallyAsZhuque } from '../ai/ai-detect-zhuque-local.js'
 import {
   compactSegmentsForStorage,
   countHighBandSegments,
@@ -46,6 +47,8 @@ import {
 import {
   mergeEpisodeMetadata,
   type EpisodeAiDetection,
+  type ZhuqueHumanizeRemainingItem,
+  type ZhuqueHumanizeSummary,
 } from '../../common/drama/episode-meta.js'
 import { now } from '../../common/http/response.js'
 import * as episodesRepo from '../../db/repos/episodes/index.js'
@@ -82,7 +85,9 @@ import {
   splitHumanizeSegmentParagraphs,
   type HumanizeSegmentPlan,
 } from '../../common/novel/novel-humanize-risk.js'
+import { auditHumanizeStyle } from '../../common/novel/novel-humanize-style-audit.js'
 import {
+  ZHUQUE_HOT_BLOCK_THRESHOLD,
   decodeZhuqueBlocks,
   selectZhuqueBlockTargets,
   type ZhuqueBlockDecodeResult,
@@ -210,9 +215,11 @@ function toEpisodeDetection(
     humanize_passed: boolean
     humanize_target: number
     humanize_warning?: string
+    zhuque_detection?: ZhuqueHumanizeSummary
   },
 ): EpisodeAiDetection {
-  const warnParts = [detect.ai_detect_warning, extra.humanize_warning].filter(Boolean)
+  // humanize_warning 只放去 AI 味自身的提示/失败原因；
+  // 检测口径免责声明单独放 ai_detect_warning，避免手动接口把「参考模型不可用…」当成改写失败原因弹出。
   return {
     probability: detect.probability,
     confidence: detect.confidence,
@@ -232,7 +239,8 @@ function toEpisodeDetection(
     humanize_attempts: extra.humanize_attempts,
     humanize_passed: extra.humanize_passed,
     humanize_target: extra.humanize_target,
-    humanize_warning: warnParts.length ? warnParts.join('；') : undefined,
+    humanize_warning: extra.humanize_warning,
+    ...(extra.zhuque_detection ? { zhuque_detection: extra.zhuque_detection } : {}),
     segments: compactSegmentsForStorage(detect.segments),
     platform_window: detect.platform_window,
     high_band_count: detect.high_band_count ?? countHighBandSegments(detect.segments),
@@ -320,10 +328,183 @@ export type HumanizeAcceptOpts = {
   force?: boolean
 }
 
+/** 中文双引号对白对数：用于拦截「把旁白改成原文没有的新台词」 */
+function countDoubleQuotedDialogue(text: string): number {
+  return (String(text || '').match(/“[^”]+”/g) || []).length
+}
+
+/** 常见姓氏（仅用于从原文抽人名护栏，不追求全量） */
+const HUMANIZE_SURNAMES = new Set(
+  '王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤柳殷常武乔文'.split(''),
+)
+const HUMANIZE_COMPOUND_SURNAMES = [
+  '拓跋', '慕容', '欧阳', '上官', '司马', '诸葛', '东方', '皇甫', '尉迟', '独孤',
+  '南宫', '夏侯', '公孙', '令狐', '宇文', '长孙', '司徒', '轩辕', '端木', '西门',
+]
+/** 人名候选末字若为这些高频虚词/动词，多半是「姓氏字开头的普通词/短语」而非人名 */
+const HUMANIZE_NAME_TAIL_STOP = new Set('的了着过们吗呢吧啊呀么这那是和与就也都不要会能可把被让给对从向往到有无说道问答看走来去上下里外前后中时说喊叫笑哭听点住站坐起回在将于没不又已才仍正还只刚却便则而且或若虽因所为以之其此哪谁何哦嗯'.split(''))
+/** 人名通常出现在分句首/标点后或这些介词连词后；句中任意位置的「姓氏字」多半是普通词的一部分 */
+const HUMANIZE_NAME_PREV_OK = new Set('的了着过和与跟同对向给被让叫把请见是有在于就也都又再还只刚问说看听'.split(''))
+const HUMANIZE_NAME_STOPWORDS = new Set([
+  '方向', '方面', '方才', '于是', '白天', '白色', '高尚', '高兴', '高大', '高度', '马上', '马匹', '马车',
+  '马蹄', '马队', '马尾', '马背', '马夫', '木头', '木门', '木桶', '木材', '柳条', '柳枝', '柳树', '杨柳',
+  '石头', '时光', '时候', '周围', '周末', '周旋', '金色', '金子', '钱财', '黄色', '黄土', '雷声', '林木',
+  '林子', '柳树', '杨树', '江水', '江面', '王上', '王国', '王者', '刘家', '张家', '李家', '王家', '陈家',
+  '赵家', '周家', '吴家', '孙家', '马家', '朱家', '胡家', '郭家', '何家', '高家', '林家', '罗家', '郑家',
+  '谢家', '宋家', '唐家', '许家', '韩家', '冯家', '邓家', '曹家', '彭家', '曾家', '肖家', '田家', '董家',
+  '袁家', '潘家', '于家', '蒋家', '蔡家', '余家', '杜家', '叶家', '程家', '苏家', '魏家', '吕家', '丁家',
+  '任家', '沈家', '姚家', '卢家', '姜家', '崔家', '钟家', '谭家', '陆家', '汪家', '范家', '金家', '石家',
+  '廖家', '贾家', '夏家', '韦家', '付家', '方家', '白家', '邹家', '孟家', '熊家', '秦家', '邱家', '江家',
+  '尹家', '薛家', '段家', '雷家', '侯家', '龙家', '史家', '陶家', '黎家', '贺家', '顾家', '毛家', '郝家',
+  '龚家', '邵家', '万家', '钱家', '严家', '覃家', '武家', '戴家', '莫家', '孔家', '向家', '汤家', '柳家',
+])
+
+function countSubstringOccurrences(hay: string, needle: string): number {
+  if (!needle) return 0
+  let count = 0
+  let idx = 0
+  while ((idx = hay.indexOf(needle, idx)) !== -1) {
+    count += 1
+    idx += needle.length
+  }
+  return count
+}
+
+/**
+ * 从原文抽取需要保护的人名/专名（确定性启发式：常见姓氏开头 + 重复出现 + 凝聚度过滤）。
+ * 用于去 AI 味改写稿的「事实不漂移」硬护栏：改写只准换说法，不准换人/丢人。
+ */
+export function extractHumanizeProperNouns(text: string): string[] {
+  const compact = String(text || '').replace(/[^\u4e00-\u9fff]/g, '')
+  if (compact.length < 4) return []
+  const counts = new Map<string, number>()
+  const segments = String(text || '').split(/[^\u4e00-\u9fff]+/)
+  for (const seg of segments) {
+    if (seg.length < 2) continue
+    for (let i = 0; i < seg.length; i++) {
+      if (i > 0 && !HUMANIZE_NAME_PREV_OK.has(seg[i - 1]!)) continue
+      const rest = seg.slice(i)
+      let surnameLen = 0
+      for (const cs of HUMANIZE_COMPOUND_SURNAMES) {
+        if (rest.startsWith(cs)) { surnameLen = cs.length; break }
+      }
+      if (!surnameLen && HUMANIZE_SURNAMES.has(rest[0]!)) surnameLen = 1
+      if (!surnameLen) continue
+      // 单姓：名 1~2 字（总长 2~3）；复姓：名 1~2 字（总长 3~4）
+      const totalLens = surnameLen === 2 ? [4, 3] : [3, 2]
+      for (const totalLen of totalLens) {
+        if (rest.length < totalLen) continue
+        const tok = rest.slice(0, totalLen)
+        if (HUMANIZE_NAME_STOPWORDS.has(tok)) continue
+        if (HUMANIZE_NAME_TAIL_STOP.has(tok[tok.length - 1]!)) continue
+        if (!counts.has(tok)) counts.set(tok, countSubstringOccurrences(compact, tok))
+      }
+    }
+  }
+  const accepted: Array<{ name: string; count: number }> = []
+  for (const [name, count] of counts) {
+    if (count < 2) continue
+    // 凝聚度：更长串与去掉末字的前缀次数不能差太多（避免把「秦默站」这类跨词片段当人名）
+    if (name.length >= 3) {
+      const prefixCount = counts.get(name.slice(0, -1)) ?? countSubstringOccurrences(compact, name.slice(0, -1))
+      if (count < prefixCount * 0.5) continue
+    }
+    accepted.push({ name, count })
+  }
+  accepted.sort((a, b) => b.name.length - a.name.length || b.count - a.count)
+  const out: string[] = []
+  for (const item of accepted) {
+    // 若已被更长的候选覆盖（如「赵铁柱」覆盖「赵铁」、「周文远」覆盖「文远」），丢弃短片段
+    if (out.some(longer => longer.includes(item.name) && longer.length > item.name.length)) continue
+    out.push(item.name)
+    if (out.length >= 24) break
+  }
+  return out
+}
+
+const HUMANIZE_CN_DIGITS: Record<string, number> = {
+  零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+}
+const HUMANIZE_CN_UNITS = new Set('年月日天夜更岁里步骑人支张枚条座面石斤文贯匹头只回次遍层丈尺寸分刻息周倍'.split(''))
+/** 单字数词（一/两/三…）只在这些强单位前才算事实，避免「一支→一根」这类量词改写误判 */
+const HUMANIZE_CN_TIME_UNITS = new Set('年月日天夜更岁里步周'.split(''))
+const HUMANIZE_CN_NON_QUANTITY = new Set(['千万', '万一'])
+const HUMANIZE_CN_NUMBER_RE = /[零一二两三四五六七八九十百千万亿]+/g
+
+function parseChineseNumeralValue(raw: string): number | null {
+  if (!raw) return null
+  let total = 0
+  let section = 0
+  let number = 0
+  let sawAny = false
+  for (const ch of raw) {
+    const d = HUMANIZE_CN_DIGITS[ch]
+    if (d != null) { number = d; sawAny = true; continue }
+    if (ch === '十') { section += (number || 1) * 10; number = 0; sawAny = true; continue }
+    if (ch === '百') { section += (number || 1) * 100; number = 0; sawAny = true; continue }
+    if (ch === '千') { section += (number || 1) * 1000; number = 0; sawAny = true; continue }
+    if (ch === '万') { total += (section + number) * 10000; section = 0; number = 0; sawAny = true; continue }
+    if (ch === '亿') { total = (total + section + number) * 100000000; section = 0; number = 0; sawAny = true; continue }
+    return null
+  }
+  if (!sawAny) return null
+  return total + section + number
+}
+
+/** 抽取原文中的数量/时间数值（阿拉伯数字与中文数字统一成数值文本，便于比对） */
+export function extractHumanizeNumericFacts(text: string): string[] {
+  const s = String(text || '')
+  const out = new Set<string>()
+  for (const m of s.matchAll(/\d+(?:\.\d+)?/g)) {
+    out.add(String(Number(m[0])))
+  }
+  HUMANIZE_CN_NUMBER_RE.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = HUMANIZE_CN_NUMBER_RE.exec(s)) !== null) {
+    const raw = m[0]
+    const next = s[m.index + raw.length] || ''
+    if (HUMANIZE_CN_NON_QUANTITY.has(raw)) continue
+    if (raw === '十' && next === '分') continue // 十分=很，不是数量
+    // 单字只认时间单位，或「百/十」等 ≥10 的整十数+量词；避免把「一样/一边/一支」当事实
+    if (raw.length < 2) {
+      const singleVal = parseChineseNumeralValue(raw)
+      const allowSingle = HUMANIZE_CN_TIME_UNITS.has(next)
+        || ((singleVal != null && singleVal >= 10) && HUMANIZE_CN_UNITS.has(next))
+      if (!allowSingle) continue
+    }
+    const val = parseChineseNumeralValue(raw)
+    if (val == null) continue
+    out.add(String(val))
+  }
+  return [...out]
+}
+
+/**
+ * 去 AI 味「事实不漂移」硬护栏：改写只改文风/句式，不得改动原文的人名与数量/时间事实。
+ * 返回 null 表示通过；否则返回可直接落日志/反馈的原因。
+ */
+export function findHumanizeFactDrift(source: string, candidate: string): string | null {
+  const names = extractHumanizeProperNouns(source)
+  const missingNames = names.filter(n => !candidate.includes(n))
+  if (missingNames.length) {
+    return `fact_drift:names:${missingNames.slice(0, 4).join(',')}`
+  }
+  const srcNums = extractHumanizeNumericFacts(source)
+  if (srcNums.length) {
+    const candSet = new Set(extractHumanizeNumericFacts(candidate))
+    const missingNums = srcNums.filter(n => !candSet.has(n))
+    if (missingNums.length) {
+      return `fact_drift:numbers:${missingNums.slice(0, 6).join(',')}`
+    }
+  }
+  return null
+}
+
 /**
  * 改写稿可用性护栏：
  * - 篇幅须接近原文（截断稿/空稿/灌水稿一律拒）
  * - 不得混入模型思考独白、改写说明或变更记录块
+ * - 不得凭空新增原文没有的对白/台词（原文无对白 → 候选出现对白；或对白数异常膨胀）
  */
 export function isHumanizeRewriteUsable(
   candidate: string,
@@ -352,6 +533,18 @@ export function isHumanizeRewriteUsable(
   if (/[，,、；;：:—\-“‘「『]$/.test(c)) {
     return { ok: false, reason: 'looks_truncated:tail' }
   }
+  // 不得凭空编对白：原文没有双引号对白，候选却出现对白，或对白数量异常膨胀
+  const srcDialogueQuotes = countDoubleQuotedDialogue(s)
+  const candDialogueQuotes = countDoubleQuotedDialogue(c)
+  if (srcDialogueQuotes === 0 && candDialogueQuotes > 0) {
+    return { ok: false, reason: `invented_dialogue:${candDialogueQuotes}` }
+  }
+  if (
+    srcDialogueQuotes > 0
+    && candDialogueQuotes > srcDialogueQuotes + Math.max(2, Math.ceil(srcDialogueQuotes * 0.2))
+  ) {
+    return { ok: false, reason: `dialogue_inflation:${candDialogueQuotes}/${srcDialogueQuotes}` }
+  }
   const quotePairs: Array<[string, string]> = [['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』']]
   for (const [open, close] of quotePairs) {
     const openCount = c.split(open).length - 1
@@ -374,13 +567,14 @@ export function isHumanizeRewriteUsable(
     return { ok: false, reason: innerQuote.ok ? 'inner_quote_regression' : innerQuote.reason }
   }
 
-  // 段落允许按说话节奏自然合并/拆分，但不能整章压成一坨或拆成碎片
+  // 段落允许按说话节奏自然合并/拆分；拆段（尤其把对白/动作从密段里拆开）是正常连载排版，
+  // 不能按对称比例误杀。只拦「整章压成一坨」和明显的碎片化拆分。
   const srcParas = s.split(/\n+/).filter(x => x.trim()).length
   const candParas = c.split(/\n+/).filter(x => x.trim()).length
   if (srcParas >= 3) {
-    const drift = Math.abs(candParas - srcParas)
-    const allowed = Math.max(4, Math.round(srcParas * 0.2))
-    if (drift > allowed) {
+    const minParas = Math.max(1, Math.floor(srcParas * 0.75))
+    const maxParas = Math.max(srcParas + 6, Math.ceil(srcParas * 2.5))
+    if (candParas < minParas || candParas > maxParas) {
       return { ok: false, reason: `paragraph_drift:${candParas}/${srcParas}` }
     }
   }
@@ -430,6 +624,12 @@ export function sharedHumanizeNgramRatio(candidate: string, source: string): num
 }
 
 function humanizeSegmentFeedback(reason: string): string {
+  if (reason.startsWith('invented_dialogue') || reason.startsWith('segment:invented_dialogue')) {
+    return '原文没有对白，不得凭空新增台词/对白（这是改写不是续写）：保持旁白，改成动作、方位、物件、结果或半句单引号心理；原文有对白才用对白'
+  }
+  if (reason.startsWith('dialogue_inflation') || reason.startsWith('segment:dialogue_inflation')) {
+    return '对白数量异常增多：只保留原文已有对白并换口气/说法，不得增写新台词或把旁白改成角色说的话'
+  }
   if (reason.startsWith('too_similar')) {
     return '改写稿和原文太像（只是换了几个词）。必须整窗换结构：调换句序、把并列口令拆进动作与半截对白、把总结式心理落到动作上'
   }
@@ -447,6 +647,9 @@ function humanizeSegmentFeedback(reason: string): string {
   }
   if (reason.startsWith('dialect_pastiche')) {
     return '不要新增方言土话/儿化词，用干净自然的普通话口语'
+  }
+  if (reason.includes('fact_drift')) {
+    return '不得改动原文事实：人名/地名/数字/时间/数量必须保留原文写法，只换句式与口气，不准换人、删人、改数、改时间'
   }
   if (reason.startsWith('too_long')) return '篇幅偏长：自然压到参考区间即可，不能靠删关键信息来凑字数'
   if (reason.startsWith('too_short')) return '篇幅偏短：自然写到参考区间即可，不要靠注水凑字数'
@@ -560,6 +763,8 @@ function paragraphQuoteProblem(out: string, src: string): string | null {
     const srcDiff = Math.abs((src.split(open).length - 1) - (src.split(close).length - 1))
     if (candDiff > srcDiff) return `unbalanced_quotes:${open}`
   }
+  // 原文该段没有双引号对白，却被改写成「角色说：“……”」→ 凭空编台词
+  if (countDoubleQuotedDialogue(src) === 0 && countDoubleQuotedDialogue(out) > 0) return 'invented_dialogue'
   if (countInnerMonologueQuoteIssues(out) > countInnerMonologueQuoteIssues(src)) return 'single_quote'
   if (out.includes("'") && !src.includes("'")) return 'ascii_single_quote'
   if (/”[ \t\u3000]*“/.test(out) && !/”[ \t\u3000]*“/.test(src)) return 'merged_speakers'
@@ -605,7 +810,9 @@ export function diagnoseStructuralSegmentRewrite(args: {
       }
       const quoteProblem = paragraphQuoteProblem(out, src)
       if (quoteProblem) {
-        if (quoteProblem === 'merged_speakers') {
+        if (quoteProblem === 'invented_dialogue') {
+          add(quoteProblem, '把旁白改成了原文没有的对白（凭空新增台词）', '原文本段没有对白：不得加引号凭空编台词；保持旁白，改成动作、方位、物件、结果或半句心理（心理用中文单引号‘……’）来换结构')
+        } else if (quoteProblem === 'merged_speakers') {
           add(quoteProblem, '一段里并进了两个说话人的对白', '一段只放一个说话人的对白，不要出现连续两个双引号对话；按原文的说话人划分写回动作+对白')
         } else if (quoteProblem === 'single_quote') {
           add(quoteProblem, '单引号心理不规范', '心理活动用中文单引号‘……’在同一段内闭合，不跨段，禁止英文半角单引号')
@@ -631,7 +838,7 @@ export function diagnoseStructuralSegmentRewrite(args: {
       const sim = sharedHumanizeNgramRatio(out, src)
       if (srcLen >= 18) perParaSim.push({ index: i, sim, weight: sim * srcLen })
       if (srcLen >= 18 && sim > 0.68) {
-        add(`paragraph_similar:${Math.round(sim * 100)}%`, '本段和原文太像', `本段和原文重合 ${Math.round(sim * 100)}%：必须换句序、换开头、换主语，或把旁白改成对白/动作；除人名、地名、数字、固定称呼外不保留原文连续 8 个汉字以上`)
+        add(`paragraph_similar:${Math.round(sim * 100)}%`, '本段和原文太像', `本段和原文重合 ${Math.round(sim * 100)}%：必须换句序、换开头、换主语或改成具体动作/结果/半句心理（原文没有对白不得加新台词）；除人名、地名、数字、固定称呼外不保留原文连续 8 个汉字以上`)
       }
     }
     // 整窗篇幅只要求落在自然区间（约 85%~115%），不锁等字数
@@ -656,7 +863,7 @@ export function diagnoseStructuralSegmentRewrite(args: {
           index: pick.index,
           reason: `window_similar:${Math.round(similarity * 100)}%`,
           issue: '整窗和原文仍太像',
-          feedback: `整窗与原文重合约 ${Math.round(similarity * 100)}%（要求≤50%）：本段必须大幅换结构，调换句序、换开头和主语，或把并列口令拆进动作与半截对白；不保留原文连续 8 个汉字以上`,
+          feedback: `整窗与原文重合约 ${Math.round(similarity * 100)}%（要求≤50%）：本段必须大幅换结构，调换句序、换开头和主语，或把并列口令拆进动作与半截对白（不得凭空新增台词）；不保留原文连续 8 个汉字以上`,
         })
       }
     }
@@ -689,6 +896,19 @@ export function diagnoseStructuralSegmentRewrite(args: {
           })
         }
       }
+    }
+    // 显著问题审计（按优先级：①高频词 → ②句式/排比/套话 → ③比喻 → ④破折号/排版 → ⑤重复）：
+    // 先抓“看得见”的问题，落到对应段落定点修复；只有阻塞项（新增/未减少）才判失败。
+    const styleAudit = auditHumanizeStyle({ candidate: assembled, source: args.source, scope: 'segment' })
+    for (const si of styleAudit.issues) {
+      if (!si.blocking) continue
+      const idx = si.paragraphIndex != null && si.paragraphIndex < paragraphs.length ? si.paragraphIndex : null
+      issues.push({
+        index: idx,
+        reason: si.code,
+        issue: si.detail,
+        feedback: si.feedback,
+      })
     }
   }
 
@@ -771,6 +991,21 @@ export function checkHumanizeSegmentRewrite(args: {
       feedback: humanizeSegmentFeedback(reason),
     }
   }
+  const factDrift = findHumanizeFactDrift(source, rewritten)
+  if (factDrift) {
+    return {
+      ok: false,
+      reason: `segment:${factDrift}`,
+      feedback: humanizeSegmentFeedback(factDrift),
+    }
+  }
+  if (countDoubleQuotedDialogue(source) === 0 && countDoubleQuotedDialogue(rewritten) > 0) {
+    return {
+      ok: false,
+      reason: 'segment:invented_dialogue',
+      feedback: humanizeSegmentFeedback('segment:invented_dialogue'),
+    }
+  }
   // 短片段也要求篇幅大致合理（约 85%~115%），但不要求逐字等长
   if (srcFlat.length >= 20 && (flatDelta / srcFlat.length < -0.15 || flatDelta / srcFlat.length > 0.15)) {
     const reason = `length_drift:${outFlat.length}/${srcFlat.length}`
@@ -788,6 +1023,17 @@ export function checkHumanizeSegmentRewrite(args: {
         const reason = `risk_remaining:${riskAfter.score}/${riskBefore.score}:${riskAfter.reasons.join(',') || 'none'}`
         return { ok: false, reason, feedback: humanizeSegmentFeedback(reason) }
       }
+    }
+  }
+  // 显著问题验收（按优先级：①高频词 → ②句式/排比/套话 → ③比喻 → ④破折号/排版 → ⑤重复）
+  const styleAudit = auditHumanizeStyle({ candidate: rewritten, source, scope: 'segment' })
+  if (styleAudit.blockingCount > 0) {
+    const blocking = styleAudit.issues.filter(i => i.blocking)
+    const first = blocking[0]!
+    return {
+      ok: false,
+      reason: `style:${first.code}`,
+      feedback: `先清显眼问题：${blocking.slice(0, 4).map(i => i.feedback).join('；')}`,
     }
   }
   return { ok: true, flatDelta, riskBefore: riskBefore.score, riskAfter: riskAfter.score }
@@ -922,6 +1168,8 @@ async function rewriteHumanizeSpansSurgically(args: {
 }): Promise<{ ok: true; content: string } | { ok: false; reason: string }> {
   const { prose, spans, billing, attempt } = args
   let out = prose
+  let rewrittenSpans = 0
+  let lastFailure = ''
   const ordered = [...spans].sort((a, b) => b.rawStart - a.rawStart)
   const maxSegmentAttempts = 3
   for (const span of ordered) {
@@ -936,7 +1184,12 @@ async function rewriteHumanizeSpansSurgically(args: {
     let repairs = 0
     if (structural) {
       const r = await rewriteStructuralSpan({ span, before, after, billing, attempt })
-      if (!r.ok) return { ok: false, reason: r.reason }
+      if (!r.ok) {
+        // 单个片段改不动就跳过它，保留其它片段的改写结果；不再整段作废/回退整章重写
+        lastFailure = r.reason
+        logTaskWarn('Novel', 'ai-humanize-surgery-span-failed', { span: spanLabel, reason: r.reason })
+        continue
+      }
       acceptedText = r.text
       acceptedDelta = r.flatDelta
       acceptedRiskBefore = r.riskBefore
@@ -979,11 +1232,16 @@ async function rewriteHumanizeSpansSurgically(args: {
           reason: check.reason,
         })
       }
-      if (!accepted) return { ok: false, reason: lastReason }
+      if (!accepted) {
+        lastFailure = lastReason
+        logTaskWarn('Novel', 'ai-humanize-surgery-span-failed', { span: spanLabel, reason: lastReason })
+        continue
+      }
     }
     // 恢复源片段各段的段首缩进/前缀（首段前缀在 rawStart 之前仍保留在 out 中，无需重复补）
     const replacement = restoreHumanizeParagraphPrefixes(acceptedText, span)
     out = out.slice(0, span.rawStart) + replacement + out.slice(span.rawEnd)
+    rewrittenSpans += 1
     logTaskWarn('Novel', 'ai-humanize-surgery-span', {
       span: spanLabel,
       reason: span.reason,
@@ -995,6 +1253,7 @@ async function rewriteHumanizeSpansSurgically(args: {
       ...(structural ? { repairs } : {}),
     })
   }
+  if (!rewrittenSpans) return { ok: false, reason: lastFailure || 'no_span_rewritten' }
   return { ok: true, content: out }
 }
 
@@ -1043,19 +1302,280 @@ export type ZhuqueGuidedHumanizeOutcome =
       warning?: string
     }
 
+type ZhuqueHumanizeComparable = Pick<ZhuqueDetectResult, 'ratio_confidence' | 'risk_segment_count'>
+  & Partial<Pick<ZhuqueDetectResult, 'softmax_confidence' | 'labels_ratio' | 'segments' | 'is_merge'>>
+
+type ZhuqueHumanizeQuality = {
+  ratio: number
+  riskSegments: number
+  /** label=1（高置信 AI 段）按字数占比，越低越好 */
+  aiShare: number | null
+  /** 整体置信度（越大越可能命中风险），越低越好 */
+  softmax: number | null
+  /** 分段平均置信度，越低越好 */
+  meanConf: number | null
+  /** 邻块平均解码后的块均分/热块数/最高块分，越低越好 */
+  meanBlock: number | null
+  hotBlocks: number | null
+  maxBlock: number | null
+}
+
+function summarizeZhuqueHumanizeQuality(r: ZhuqueHumanizeComparable): ZhuqueHumanizeQuality {
+  const ratio = Number.isFinite(r.ratio_confidence) ? r.ratio_confidence : 1
+  const riskSegments = Number.isFinite(r.risk_segment_count) ? r.risk_segment_count : 0
+  const segments = Array.isArray(r.segments) ? r.segments : []
+  const softmax = typeof r.softmax_confidence === 'number' && Number.isFinite(r.softmax_confidence)
+    ? r.softmax_confidence
+    : null
+
+  let aiShare: number | null = null
+  if (segments.length) {
+    let totalChars = 0
+    let aiChars = 0
+    for (const seg of segments) {
+      const len = Number.isFinite(seg.char_count) && seg.char_count > 0
+        ? seg.char_count
+        : Math.max(1, (seg.text || '').length)
+      totalChars += len
+      if (seg.label === 1 || seg.label_name === 'ai') aiChars += len
+    }
+    if (totalChars > 0) aiShare = aiChars / totalChars
+  } else if (typeof r.labels_ratio?.ai === 'number' && Number.isFinite(r.labels_ratio.ai)) {
+    aiShare = r.labels_ratio.ai
+  }
+
+  let meanConf: number | null = null
+  if (segments.length) {
+    const sum = segments.reduce((acc, s) => acc + (Number.isFinite(s.conf) ? clampUnit(s.conf) : 0), 0)
+    meanConf = sum / segments.length
+  }
+
+  let meanBlock: number | null = null
+  let hotBlocks: number | null = null
+  let maxBlock: number | null = null
+  if (segments.length >= 2 && r.is_merge !== true) {
+    const decoded = decodeZhuqueBlocks(
+      segments.map(s => ({ conf: s.conf, position: s.position, text: s.text })),
+    )
+    if (decoded.ok && decoded.blocks.length) {
+      const scores = decoded.blocks.map(b => b.conf)
+      meanBlock = scores.reduce((acc, v) => acc + v, 0) / scores.length
+      hotBlocks = scores.filter(v => v >= ZHUQUE_HOT_BLOCK_THRESHOLD).length
+      maxBlock = Math.max(...scores)
+    }
+  }
+
+  return { ratio, riskSegments, aiShare, softmax, meanConf, meanBlock, hotBlocks, maxBlock }
+}
+
+function clampUnit(v: number): number {
+  return Math.max(0, Math.min(1, v))
+}
+
+function zhuqueQualityForLog(q: ZhuqueHumanizeQuality): Record<string, number> {
+  const out: Record<string, number> = {
+    ratio: round4(q.ratio),
+    riskSegments: q.riskSegments,
+  }
+  if (q.aiShare != null) out.aiShare = round4(q.aiShare)
+  if (q.softmax != null) out.softmax = round4(q.softmax)
+  if (q.meanConf != null) out.meanConf = round4(q.meanConf)
+  if (q.meanBlock != null) out.meanBlock = round4(q.meanBlock)
+  if (q.hotBlocks != null) out.hotBlocks = q.hotBlocks
+  if (q.maxBlock != null) out.maxBlock = round4(q.maxBlock)
+  return out
+}
+
+/**
+ * 把朱雀检测结果整理成「人工 / AI / 疑似 AI」三档占比 + 本次仍未合格的分段清单。
+ * 未合格项会随章节 metadata 保存，下次点击去 AI 味时优先定位这些片段继续改写。
+ */
+export function buildZhuqueHumanizeSummary(args: {
+  final: ZhuqueDetectResult
+  baseline?: ZhuqueDetectResult | null
+  attempts?: number
+  accepted?: number
+}): ZhuqueHumanizeSummary {
+  const final = args.final
+  const segments = Array.isArray(final.segments) ? final.segments : []
+  const decoded = segments.length >= 2 && final.is_merge !== true
+    ? decodeZhuqueBlocks(segments.map(s => ({ conf: s.conf, position: s.position, text: s.text })))
+    : { ok: false as const }
+  const blockConfs = decoded.ok ? decoded.blocks.map(b => b.conf) : []
+
+  const remaining: ZhuqueHumanizeRemainingItem[] = []
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!
+    const labelName: 'human' | 'ai' | 'suspected_ai' = seg.label === 0 || seg.label_name === 'human'
+      ? 'human'
+      : seg.label === 1 || seg.label_name === 'ai'
+        ? 'ai'
+        : 'suspected_ai'
+    if (labelName === 'human') continue
+    const pos = Array.isArray(seg.position) ? seg.position : null
+    const charStart = pos ? Math.max(0, Math.round(Number(pos[0]) || 0)) : 0
+    const charEnd = pos ? Math.max(charStart, Math.round(Number(pos[1]) || 0)) : 0
+    const adjacentBlocks = [
+      i - 1 >= 0 ? blockConfs[i - 1] : undefined,
+      i < blockConfs.length ? blockConfs[i] : undefined,
+    ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    const blockConf = adjacentBlocks.length ? Math.max(...adjacentBlocks) : undefined
+    const text = String(seg.text || '').slice(0, 600)
+    remaining.push({
+      index: Number.isFinite(seg.order) && seg.order > 0 ? seg.order : i + 1,
+      char_start: charStart,
+      char_end: charEnd,
+      label: labelName,
+      conf: round4(clampUnit(seg.conf)),
+      ...(blockConf != null ? { block_conf: round4(blockConf) } : {}),
+      ...(text ? { text } : {}),
+      reason: labelName === 'ai' ? 'label_ai' : 'label_suspected_ai',
+    })
+  }
+
+  const labels = final.labels_ratio || { human: 0, ai: 0, suspected_ai: 0 }
+  const baseline = args.baseline
+  const baselineLabels = baseline?.labels_ratio
+  return {
+    ratio_confidence: round4(clampUnit(final.ratio_confidence)),
+    softmax_confidence: round4(clampUnit(final.softmax_confidence)),
+    labels_ratio: {
+      human: round4(clampUnit(labels.human)),
+      ai: round4(clampUnit(labels.ai)),
+      suspected_ai: round4(clampUnit(labels.suspected_ai)),
+    },
+    risk_segment_count: Math.max(0, Math.round(Number(final.risk_segment_count) || remaining.length)),
+    segment_count: Math.max(0, Math.round(Number(final.segment_count) || segments.length)),
+    remaining,
+    remaining_count: remaining.length,
+    ...(baseline
+      ? {
+          baseline_ratio_confidence: round4(clampUnit(baseline.ratio_confidence)),
+          ...(baselineLabels
+            ? {
+                baseline_labels_ratio: {
+                  human: round4(clampUnit(baselineLabels.human)),
+                  ai: round4(clampUnit(baselineLabels.ai)),
+                  suspected_ai: round4(clampUnit(baselineLabels.suspected_ai)),
+                },
+              }
+            : {}),
+        }
+      : {}),
+    ...(args.attempts != null ? { attempts: args.attempts } : {}),
+    ...(args.accepted != null ? { accepted: args.accepted } : {}),
+    checked_at: final.detected_at || now(),
+  }
+}
+
+/**
+ * 在上次记录仍未合格的分段里，按原文摘录定位当前正文区间（正文改写后位置可能变化）。
+ * 只返回能可靠匹配到的区间；定位不到的不强行按旧坐标改写。
+ */
+export function locateZhuqueRemainingSpans(
+  prose: string,
+  remaining: ZhuqueHumanizeRemainingItem[] | null | undefined,
+): Array<{ start: number; end: number }> {
+  const text = String(prose || '')
+  const out: Array<{ start: number; end: number }> = []
+  for (const item of remaining || []) {
+    const snippet = String(item?.text || '').trim()
+    if (!snippet) {
+      // 无摘录时只有在旧区间仍合法时兜底
+      if (item.char_end > item.char_start && item.char_end <= text.length) {
+        out.push({ start: item.char_start, end: item.char_end })
+      }
+      continue
+    }
+    let start = text.indexOf(snippet)
+    let end = start >= 0 ? start + snippet.length : -1
+    if (start < 0) {
+      const head = snippet.slice(0, Math.min(48, snippet.length))
+      const tail = snippet.length > 48 ? snippet.slice(-48) : ''
+      if (head.length >= 8) {
+        const h = text.indexOf(head)
+        if (h >= 0) {
+          let e = Math.min(text.length, h + snippet.length)
+          if (tail && tail.length >= 8) {
+            const t = text.indexOf(tail, h + head.length)
+            if (t >= 0) e = Math.min(text.length, t + tail.length)
+          }
+          start = h
+          end = e
+        }
+      }
+    }
+    if (start >= 0 && end > start) {
+      out.push({ start, end: Math.min(text.length, end) })
+    }
+  }
+  out.sort((a, b) => a.start - b.start)
+  const merged: Array<{ start: number; end: number }> = []
+  for (const span of out) {
+    const last = merged[merged.length - 1]
+    if (last && span.start <= last.end) last.end = Math.max(last.end, span.end)
+    else merged.push({ ...span })
+  }
+  return merged
+}
+
 /**
  * 朱雀真分才是外部平台的真实判定，站内统计/困惑度切窗只是模拟：
  * 手动去 AI 味必须用朱雀分段定位疑似窗，并在每轮改写后用朱雀复检；
- * 只有疑似占比真实下降才采纳，否则保留原稿（避免「越改人工特征越低」）。
+ * 只要复检结果相对当前稿有真实提升就采纳，否则保留当前稿（避免「越改人工特征越低」）。
+ *
+ * 注意：疑似占比（ratio_confidence）与风险段数（risk_segment_count）在满格文本上会饱和
+ * （全部窗口都非 human 时恒为 1.00 / N 段），此时必须继续比较连续指标：
+ * - 高置信 AI 段（label=1）字数占比下降（AI → suspected 也是实打实的降级）；
+ * - softmax_confidence、分段平均 conf、邻块平均解码后的块分下降。
+ * 否则像「AI 占比 34%→21%、平均 conf 0.87→0.72」这种明显提升会被误判为 0 提升而整稿丢弃。
  */
 export function isZhuqueHumanizeImproved(
-  before: Pick<ZhuqueDetectResult, 'ratio_confidence' | 'risk_segment_count'>,
-  after: Pick<ZhuqueDetectResult, 'ratio_confidence' | 'risk_segment_count'>,
+  before: ZhuqueHumanizeComparable,
+  after: ZhuqueHumanizeComparable,
 ): boolean {
-  const b = Number.isFinite(before.ratio_confidence) ? before.ratio_confidence : 1
-  const a = Number.isFinite(after.ratio_confidence) ? after.ratio_confidence : 1
-  if (a < b - 0.005) return true
-  if (Math.abs(a - b) <= 0.005 && after.risk_segment_count < before.risk_segment_count) return true
+  const b = summarizeZhuqueHumanizeQuality(before)
+  const a = summarizeZhuqueHumanizeQuality(after)
+  const ratioEps = 0.005
+
+  // 1) 疑似风险占比（主指标）
+  if (a.ratio < b.ratio - ratioEps) return true
+  if (a.ratio > b.ratio + ratioEps) return false
+
+  // 2) 风险段数
+  if (a.riskSegments < b.riskSegments) return true
+  if (a.riskSegments > b.riskSegments) return false
+
+  // 3) 高置信 AI 段占比（label 1 → label 2 属提升）
+  if (a.aiShare != null && b.aiShare != null) {
+    if (a.aiShare < b.aiShare - 0.003) return true
+    if (a.aiShare > b.aiShare + 0.003) return false
+  }
+
+  // 4) 整体置信度
+  if (a.softmax != null && b.softmax != null) {
+    if (a.softmax < b.softmax - ratioEps) return true
+    if (a.softmax > b.softmax + ratioEps) return false
+  }
+
+  // 5) 分段平均置信度
+  if (a.meanConf != null && b.meanConf != null) {
+    if (a.meanConf < b.meanConf - 0.01) return true
+    if (a.meanConf > b.meanConf + 0.01) return false
+  }
+
+  // 6) 邻块平均解码的块级分数
+  if (a.meanBlock != null && b.meanBlock != null) {
+    if (a.meanBlock < b.meanBlock - 0.01) return true
+    if (a.meanBlock > b.meanBlock + 0.01) return false
+  }
+  if (a.hotBlocks != null && b.hotBlocks != null) {
+    if (a.hotBlocks < b.hotBlocks) return true
+    if (a.hotBlocks > b.hotBlocks) return false
+  }
+  if (a.maxBlock != null && b.maxBlock != null) {
+    if (a.maxBlock < b.maxBlock - 0.01) return true
+  }
   return false
 }
 
@@ -1068,6 +1588,8 @@ export async function runZhuqueGuidedHumanize(args: {
   onProgress?: (status: string) => void
   logModule?: string
   billingReasonPrefix?: string
+  /** 上次去 AI 味记录仍未合格的分段：本次点击优先继续定位/改写这些片段 */
+  previousRemaining?: ZhuqueHumanizeRemainingItem[]
   deps?: ZhuqueGuidedHumanizeDeps
 }): Promise<ZhuqueGuidedHumanizeOutcome> {
   const logModule = args.logModule || 'Novel'
@@ -1075,12 +1597,33 @@ export async function runZhuqueGuidedHumanize(args: {
   if (!initial.trim()) return { configured: true, ok: false, error: '正文为空' }
 
   let detectFn: (text: string) => Promise<ZhuqueDetectResult>
+  let usedLocalFallback = false
+  let localFallbackReason = ''
   if (args.deps?.detect) {
-    detectFn = args.deps.detect
+    const injected = args.deps.detect
+    detectFn = async (text: string) => {
+      const result = await injected(text)
+      if (result.local_fallback) {
+        usedLocalFallback = true
+        localFallbackReason = result.fallback_reason || localFallbackReason || '本地回退分类'
+      }
+      return result
+    }
   } else {
     const resolved = await resolveZhuqueConfig()
     if (!resolved.configured) return { configured: false }
-    detectFn = (text: string) => detectTextWithZhuque(text, { isMerge: false })
+    // 朱雀调用失败时回退本地同口径分类（同形结果：窗口/块均分/conf/labels/position），
+    // 一次失败后本轮后续复检直接走本地，避免每轮再等超时；结果里标注 local_fallback。
+    detectFn = async (text: string) => {
+      const result = usedLocalFallback
+        ? classifyTextLocallyAsZhuque(text, { isMerge: false, reason: localFallbackReason })
+        : await detectTextWithZhuque(text, { isMerge: false, localFallback: true })
+      if (result.local_fallback) {
+        usedLocalFallback = true
+        localFallbackReason = result.fallback_reason || localFallbackReason
+      }
+      return result
+    }
   }
 
   args.onProgress?.('正在用朱雀检测定位疑似 AI 窗口…')
@@ -1113,8 +1656,32 @@ export async function runZhuqueGuidedHumanize(args: {
   }
   logState('ai-humanize-zhuque-baseline', {
     segments: baseline.segment_count,
-    riskSegments: baseline.risk_segment_count,
+    ...zhuqueQualityForLog(summarizeZhuqueHumanizeQuality(baseline)),
   })
+
+  // 上次点击记录下来的未合格分段：先按摘录在当前正文中定位；
+  // 仅保留当前检测仍判非人工（label != 0）的区间，避免把已修好的段落再次洗坏。
+  const recordedRemaining = Array.isArray(args.previousRemaining) ? args.previousRemaining : []
+  const locatedPreviousSpans = recordedRemaining.length
+    ? locateZhuqueRemainingSpans(current, recordedRemaining)
+    : []
+  const baselineRiskRanges = currentResult.segments
+    .filter(s => s.label !== 0 && Array.isArray(s.position))
+    .map(s => ({ start: Number(s.position![0]) || 0, end: Number(s.position![1]) || 0 }))
+  const previousPreferredSpans = baselineRiskRanges.length
+    ? locatedPreviousSpans.filter(sp => baselineRiskRanges.some(r => sp.start < r.end && sp.end > r.start))
+    : locatedPreviousSpans
+  if (recordedRemaining.length) {
+    logState('ai-humanize-zhuque-continue', {
+      recordedRemaining: recordedRemaining.length,
+      locatedSpans: locatedPreviousSpans.length,
+      preferredSpans: previousPreferredSpans.length,
+      previousItems: recordedRemaining
+        .slice(0, 6)
+        .map(it => `#${it.index}:${it.label}:${round4(it.conf)}@${it.char_start}-${it.char_end}`)
+        .join(','),
+    })
+  }
 
   const rewriteSpansFn = args.deps?.rewriteSpans
     ?? (async (a) => rewriteHumanizeSpansSurgically({
@@ -1124,15 +1691,38 @@ export async function runZhuqueGuidedHumanize(args: {
       attempt: a.attempt,
     }))
   const rewriteFullFn = args.deps?.rewriteFull ?? (async (a) => {
-    const out = await humanizeAiTextDetectionPass(
-      { text: a.text, mode: 'full' },
-      a.billing
-        ? { ...a.billing, reason: `${billingReasonPrefix}·整章重写（第${a.attempt}轮）` }
-        : undefined,
-    )
-    return normalizeHumanizeChapterLayout(
-      normalizeHumanizeMarkup(trimOuterChapterBlankLines(out.content)),
-    )
+    let feedback = ''
+    let candidate = ''
+    // 整章重写后先做「显著问题审计」（①高频词→②句式/排比/套话→③比喻→④破折号/排版→⑤重复）：
+    // 若阻塞项还在（新增或没减少），带着具体问题清单再改一版；两次仍不过就交回上层按朱雀分决定。
+    for (let styleTry = 1; styleTry <= 2; styleTry++) {
+      const out = await humanizeAiTextDetectionPass(
+        { text: a.text, mode: 'full', feedback: feedback || undefined },
+        a.billing
+          ? {
+              ...a.billing,
+              reason: `${billingReasonPrefix}·整章重写（第${a.attempt}轮${styleTry > 1 ? '·修显著问题' : ''}）`,
+            }
+          : undefined,
+      )
+      candidate = normalizeHumanizeChapterLayout(
+        normalizeHumanizeMarkup(trimOuterChapterBlankLines(out.content)),
+      )
+      const audit = auditHumanizeStyle({ candidate, source: a.text, scope: 'chapter' })
+      if (audit.blockingCount === 0) break
+      const blocking = audit.issues.filter(i => i.blocking)
+      feedback = blocking
+        .slice(0, 8)
+        .map(i => `- ${i.detail}：${i.feedback}`)
+        .join('\n')
+      logTaskWarn(logModule, 'ai-humanize-full-style-retry', {
+        attempt: a.attempt,
+        styleTry,
+        blockingCount: audit.blockingCount,
+        summary: audit.summary,
+      })
+    }
+    return candidate
   })
 
   /**
@@ -1144,14 +1734,22 @@ export async function runZhuqueGuidedHumanize(args: {
   const collectZhuqueTargetSpans = (
     result: ZhuqueDetectResult,
     prose: string,
+    preferredSpans?: Array<{ start: number; end: number }>,
   ): {
     spans: Array<{ start: number; end: number }>
     source: 'block' | 'fallback'
+    previousSpans: number
     blockDecode?: ZhuqueBlockDecodeResult
     blockPlan?: ZhuqueBlockTargetPlan
   } => {
     const decoded = decodeZhuqueBlocks(
-      result.segments.map(s => ({ conf: s.conf, position: s.position, text: s.text })),
+      result.segments.map(s => ({
+        conf: s.conf,
+        position: s.position,
+        text: s.text,
+        label: s.label,
+        label_name: s.label_name,
+      })),
     )
     const plan = decoded.ok
       ? selectZhuqueBlockTargets(decoded, {
@@ -1160,29 +1758,48 @@ export async function runZhuqueGuidedHumanize(args: {
         maxWindows: 4,
       })
       : undefined
+    const preferred = (preferredSpans || [])
+      .filter(sp => sp.end > sp.start)
+      .map(sp => ({ start: Math.max(0, sp.start), end: Math.min(prose.length, sp.end) }))
+    const mergeSpans = (base: Array<{ start: number; end: number }>) => {
+      if (!preferred.length) return base
+      const all = [...base, ...preferred].sort((a, b) => a.start - b.start)
+      const merged: Array<{ start: number; end: number }> = []
+      for (const span of all) {
+        const last = merged[merged.length - 1]
+        if (last && span.start <= last.end) last.end = Math.max(last.end, span.end)
+        else merged.push({ ...span })
+      }
+      return merged
+    }
     if (plan?.consistent && plan.targets.length) {
       const lead = prose.length - prose.trimStart().length
+      const base = plan.targets.map(t => ({
+        start: t.rawStart + lead,
+        end: t.rawEnd + lead,
+      }))
       return {
         source: 'block',
-        spans: plan.targets.map(t => ({
-          start: t.rawStart + lead,
-          end: t.rawEnd + lead,
-        })),
+        spans: mergeSpans(base),
+        previousSpans: preferred.length,
         blockDecode: decoded,
         blockPlan: plan,
       }
     }
+    const fallbackSpans = collectZhuqueRiskRawSpans(result, prose, { borderConf })
     return {
       source: 'fallback',
-      spans: collectZhuqueRiskRawSpans(result, prose, { borderConf }),
+      spans: mergeSpans(fallbackSpans),
+      previousSpans: preferred.length,
       ...(decoded.ok ? { blockDecode: decoded } : {}),
       ...(plan ? { blockPlan: plan } : {}),
     }
   }
 
   while (attempts < loopMaxAttempts) {
-    if (currentResult.ratio_confidence <= targetRatio) break
-    const targets = collectZhuqueTargetSpans(currentResult, current)
+    const preferredForAttempt = attempts === 0 ? previousPreferredSpans : []
+    if (currentResult.ratio_confidence <= targetRatio && !preferredForAttempt.length) break
+    const targets = collectZhuqueTargetSpans(currentResult, current, preferredForAttempt)
     const riskSpans = targets.spans
     logState('ai-humanize-zhuque-targets', {
       source: targets.source,
@@ -1193,60 +1810,64 @@ export async function runZhuqueGuidedHumanize(args: {
         : undefined,
       hotBlocks: targets.blockPlan?.hotBlocks.map(b => `B${b.index + 1}:${b.conf.toFixed(4)}`),
       latentHotBlocks: targets.blockPlan?.latentHotBlocks.map(b => `B${b.index + 1}:${b.conf.toFixed(4)}`),
+      aiWindows: targets.blockPlan?.aiWindows.map(i => i + 1),
       targetWindows: targets.blockPlan?.targets.length
-        ? targets.blockPlan.targets.map(t => `W${t.windowIndex + 1}:${t.conf.toFixed(4)}->B${t.coversBlocks.map(k => k + 1).join(',')}`)
+        ? targets.blockPlan.targets.map(t => `W${t.windowIndex + 1}[${t.priority}]:${t.conf.toFixed(4)}->B${t.coversBlocks.map(k => k + 1).join(',')}`)
         : undefined,
+      previousSpans: targets.previousSpans,
       spans: riskSpans.length,
     })
     if (!riskSpans.length) break
     attempts += 1
-    args.onProgress?.(`正在按朱雀疑似段改写（第 ${attempts}/${loopMaxAttempts} 轮）…`)
+    args.onProgress?.(`正在按朱雀风险段改写（先 AI 后疑似，第 ${attempts}/${loopMaxAttempts} 轮）…`)
     const beforeRatio = currentResult.ratio_confidence
     let candidate = ''
     let candidatePath = 'surgery'
-    // 奇数轮优先定点手术（只改朱雀疑似窗）；偶数轮整章重写，避免同一策略连续失败
-    const preferFull = !goodBaseline && attempts % 2 === 0
-    if (!preferFull) {
-      const plan = planHumanizeSurgery(current, {
-        suspectedRawSpans: riskSpans,
-        // 朱雀可用时不再用站内风险窗另选目标，避免改坏朱雀原本判人工的窗
-        riskWindows: [],
-        maxCoverage: 0.85,
-        blockingPatterns: 0,
-      })
-      logState('ai-humanize-zhuque-plan', {
-        attempt: attempts,
-        kind: plan.kind,
-        reason: plan.reason,
-        coverage: plan.kind === 'spans' ? plan.coverage : undefined,
-        spans: plan.kind === 'spans'
-          ? plan.spans.map(s => `${s.paragraphStart + 1}-${s.paragraphEnd + 1}:${s.reason}`).join(',')
-          : undefined,
-        zhuqueRiskSpans: riskSpans.length,
-      })
-      if (plan.kind === 'spans' && plan.spans.length) {
-        try {
-          const r = await rewriteSpansFn({
-            prose: current,
-            spans: plan.spans,
-            billing: args.billing
-              ? { ...args.billing, reason: `${billingReasonPrefix}·疑似窗重写（第${attempts}轮）` }
-              : undefined,
-            attempt: attempts,
-          })
-          if (r.ok) candidate = r.content
-          else {
-            lastFailure = `surgery:${r.reason}`
-            logState('ai-humanize-zhuque-surgery-failed', { attempt: attempts, reason: r.reason })
-          }
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err)
-          lastFailure = `surgery_error:${msg}`
-          logState('ai-humanize-zhuque-surgery-failed', { attempt: attempts, error: msg })
+    // 每次只改定位到的片段：模型只拿到待改写片段（+前后 160 字参考），不再整章送模型；
+    // 有可定位片段时不再走整章重写，也不再把整章正文塞进重写 prompt。
+    const plan = planHumanizeSurgery(current, {
+      suspectedRawSpans: riskSpans,
+      // 朱雀可用时不再用站内风险窗另选目标，避免改坏朱雀原本判人工的窗
+      riskWindows: [],
+      maxCoverage: 0.85,
+      blockingPatterns: 0,
+      // 朱雀已定位到目标窗：覆盖率高/篇章短也按片段逐段改，不退回整章重写
+      preferSpans: true,
+    })
+    logState('ai-humanize-zhuque-plan', {
+      attempt: attempts,
+      kind: plan.kind,
+      reason: plan.reason,
+      coverage: plan.kind === 'spans' ? plan.coverage : undefined,
+      spans: plan.kind === 'spans'
+        ? plan.spans.map(s => `${s.paragraphStart + 1}-${s.paragraphEnd + 1}:${s.reason}`).join(',')
+        : undefined,
+      zhuqueRiskSpans: riskSpans.length,
+    })
+    const plannedSpans = plan.kind === 'spans' ? plan.spans : []
+    if (plannedSpans.length) {
+      try {
+        const r = await rewriteSpansFn({
+          prose: current,
+          spans: plannedSpans,
+          billing: args.billing
+            ? { ...args.billing, reason: `${billingReasonPrefix}·AI/疑似窗重写（第${attempts}轮）` }
+            : undefined,
+          attempt: attempts,
+        })
+        if (r.ok) candidate = r.content
+        else {
+          lastFailure = `surgery:${r.reason}`
+          logState('ai-humanize-zhuque-surgery-failed', { attempt: attempts, reason: r.reason })
         }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err)
+        lastFailure = `surgery_error:${msg}`
+        logState('ai-humanize-zhuque-surgery-failed', { attempt: attempts, error: msg })
       }
     }
-    if (!candidate.trim() && !goodBaseline) {
+    // 只有完全定位不到可改片段（plan=full）时才整章改写；片段改失败就保留原稿等下一轮
+    if (!plannedSpans.length && !candidate.trim() && !goodBaseline) {
       candidatePath = 'full'
       try {
         candidate = await rewriteFullFn({ text: current, billing: args.billing, attempt: attempts })
@@ -1256,7 +1877,7 @@ export async function runZhuqueGuidedHumanize(args: {
         logState('ai-humanize-zhuque-full-failed', { attempt: attempts, error: msg })
       }
     }
-    candidate = normalizeHumanizeChapterLayout(candidate || '')
+    candidate = normalizeHumanizeChapterLayout(normalizeHumanizeMarkup(candidate || ''))
     if (!candidate.trim() || candidate.trim() === current.trim()) {
       lastFailure = lastFailure || 'noop'
       logState('ai-humanize-zhuque-noop', { attempt: attempts, path: candidatePath })
@@ -1272,6 +1893,16 @@ export async function runZhuqueGuidedHumanize(args: {
       })
       continue
     }
+    const factDrift = findHumanizeFactDrift(current, candidate)
+    if (factDrift) {
+      lastFailure = `fact_drift:${factDrift}`
+      logState('ai-humanize-zhuque-candidate-rejected', {
+        attempt: attempts,
+        path: candidatePath,
+        reason: factDrift,
+      })
+      continue
+    }
     let after: ZhuqueDetectResult
     try {
       after = await detectFn(candidate)
@@ -1282,15 +1913,18 @@ export async function runZhuqueGuidedHumanize(args: {
       // 复检不可用时绝不盲采候选稿
       break
     }
-    if (!isZhuqueHumanizeImproved(currentResult, after)) {
+    const beforeResult = currentResult
+    if (!isZhuqueHumanizeImproved(beforeResult, after)) {
       lastFailure = `zhuque_not_improved:${pct(beforeRatio)}->${pct(after.ratio_confidence)}`
       logState('ai-humanize-zhuque-rejected', {
         attempt: attempts,
         path: candidatePath,
         beforeRatio: round4(beforeRatio),
         afterRatio: round4(after.ratio_confidence),
-        beforeRiskSegments: currentResult.risk_segment_count,
+        beforeRiskSegments: beforeResult.risk_segment_count,
         afterRiskSegments: after.risk_segment_count,
+        before: zhuqueQualityForLog(summarizeZhuqueHumanizeQuality(beforeResult)),
+        after: zhuqueQualityForLog(summarizeZhuqueHumanizeQuality(after)),
       })
       continue
     }
@@ -1302,13 +1936,27 @@ export async function runZhuqueGuidedHumanize(args: {
       path: candidatePath,
       beforeRatio: round4(beforeRatio),
       afterRatio: round4(after.ratio_confidence),
+      before: zhuqueQualityForLog(summarizeZhuqueHumanizeQuality(beforeResult)),
+      after: zhuqueQualityForLog(summarizeZhuqueHumanizeQuality(after)),
     })
   }
 
   const improved = accepted > 0 && current.trim() !== initial.trim()
-  const warning = !improved && attempts > 0
-    ? `朱雀检测复检未降低疑似占比${lastFailure ? `（${lastFailure}）` : ''}，当前 ${pct(currentResult.ratio_confidence)}，已保留原稿`
-    : undefined
+  const failureKind = lastFailure.split(':')[0] || ''
+  const candidateCallFailed = failureKind === 'full_error'
+    || failureKind === 'surgery_error'
+    || failureKind === 'unusable'
+    || failureKind === 'recheck_failed'
+  let warning: string | undefined
+  if (!improved && attempts > 0) {
+    warning = candidateCallFailed
+      ? `去 AI 味改写未产生可用候选${lastFailure ? `（${lastFailure}）` : ''}，当前 ${pct(currentResult.ratio_confidence)}，已保留原稿`
+      : `朱雀检测复检未发现提升（疑似占比/高风险段/置信度均未改善）${lastFailure ? `（${lastFailure}）` : ''}，当前 ${pct(currentResult.ratio_confidence)}，已保留原稿`
+  }
+  if (usedLocalFallback) {
+    const localNote = `朱雀检测接口调用失败（${localFallbackReason || '未知错误'}），本次已用本地同口径启发式分类代替（非官方结果，疑似占比 ${pct(currentResult.ratio_confidence)}）`
+    warning = warning ? `${warning}；${localNote}` : localNote
+  }
   return {
     configured: true,
     ok: true,
@@ -1397,6 +2045,8 @@ export async function runNovelChapterAiHumanizeHook(args: {
   onProgress?: (status: string) => void
   /** 章节页手动按钮：忽略关闭自动去AI味，且不因站内分低于目标而跳过改写 */
   force?: boolean
+  /** 上次去 AI 味记录仍未合格的分段（手动继续修改时传入） */
+  previousZhuqueRemaining?: ZhuqueHumanizeRemainingItem[]
 }): Promise<NovelAiHumanizeHookResult> {
   const { episodeId, chapterNumber, meta, billing, onProgress } = args
   // 只清首尾空行，不动正文行；章节排版统一为顶格段落 + 段间空行（见 normalizeChapterReadableLayout）
@@ -1478,8 +2128,9 @@ export async function runNovelChapterAiHumanizeHook(args: {
   let warning: string | undefined
 
   // 手动按钮且已配置朱雀检测：以朱雀真实分段为唯一手术目标 + 每轮朱雀复检，
-  // 疑似占比没有真实下降就保留原稿（站内模拟窗与外部平台判定会脱节）。
+  // 只要相对当前稿有真实提升（疑似占比/风险段/高风险 AI 占比/置信度/块分）就采纳并保存，否则保留当前稿。
   let zhuqueHandled = false
+  let zhuqueSummary: ZhuqueHumanizeSummary | undefined
   if (args.force && maxAttempts > 0) {
     const zhuqueOut = await runZhuqueGuidedHumanize({
       text: prose,
@@ -1488,6 +2139,7 @@ export async function runNovelChapterAiHumanizeHook(args: {
       onProgress,
       logModule: 'Novel',
       billingReasonPrefix: '小说章节去AI味·朱雀引导',
+      previousRemaining: args.previousZhuqueRemaining,
     })
     if (zhuqueOut.configured) {
       zhuqueHandled = true
@@ -1505,12 +2157,22 @@ export async function runNovelChapterAiHumanizeHook(args: {
           )
         }
         warning = zhuqueOut.warning
+        zhuqueSummary = buildZhuqueHumanizeSummary({
+          final: zhuqueOut.final,
+          baseline: zhuqueOut.baseline,
+          attempts: zhuqueOut.attempts,
+          accepted: zhuqueOut.accepted,
+        })
         logTaskWarn('Novel', 'ai-humanize-zhuque-summary', {
           chapterNumber,
           attempts,
           accepted,
           baselineRatio: Math.round(zhuqueOut.baseline.ratio_confidence * 10000) / 10000,
           finalRatio: Math.round(zhuqueOut.final.ratio_confidence * 10000) / 10000,
+          human: zhuqueSummary.labels_ratio.human,
+          ai: zhuqueSummary.labels_ratio.ai,
+          suspectedAi: zhuqueSummary.labels_ratio.suspected_ai,
+          remainingCount: zhuqueSummary.remaining_count,
         })
       }
     }
@@ -1552,6 +2214,7 @@ export async function runNovelChapterAiHumanizeHook(args: {
         blockingPatterns: patternScan.blocking_count,
       })
     }
+    let lastFullStyleFeedback = ''
     while (shouldContinueHumanizeRewriteLoop({
       force: args.force,
       attempts,
@@ -1594,6 +2257,7 @@ export async function runNovelChapterAiHumanizeHook(args: {
               detection: toHint(detect, prose),
               // 手动按钮：成片指纹才整章改写；自动闭环仍用检测定点精修
               mode: args.force ? 'full' : 'excerpt',
+              feedback: args.force ? lastFullStyleFeedback || undefined : undefined,
             },
             billing
               ? { ...billing, reason: `小说章节去AI味（第${attempts}次）` }
@@ -1628,6 +2292,39 @@ export async function runNovelChapterAiHumanizeHook(args: {
             sourceChars: countNovelChars(beforeProse),
           })
           continue
+        }
+        const factDrift = findHumanizeFactDrift(beforeProse, candidate)
+        if (factDrift) {
+          rejected += 1
+          if (args.force) {
+            lastFullStyleFeedback = `上一稿改动/丢失了原文的人名或数字事实（${factDrift}）：人名/地名/数字/时间/数量必须原样保留，只改句式与口气，把人名和数字改回原文再改 AI 腔`
+          }
+          logTaskWarn('Novel', 'ai-humanize-candidate-rejected', {
+            chapterNumber,
+            attempt: attempts,
+            reason: factDrift,
+            candidateChars: countNovelChars(candidate),
+            sourceChars: countNovelChars(beforeProse),
+          })
+          continue
+        }
+        if (args.force && attempts < maxAttempts) {
+          const styleAudit = auditHumanizeStyle({ candidate, source: beforeProse, scope: 'chapter' })
+          if (styleAudit.blockingCount > 0) {
+            const blocking = styleAudit.issues.filter(i => i.blocking)
+            lastFullStyleFeedback = blocking
+              .slice(0, 8)
+              .map(i => `- ${i.detail}：${i.feedback}`)
+              .join('\n')
+            rejected += 1
+            logTaskWarn('Novel', 'ai-humanize-full-style-rejected', {
+              chapterNumber,
+              attempt: attempts,
+              blockingCount: styleAudit.blockingCount,
+              summary: styleAudit.summary,
+            })
+            continue
+          }
         }
         const afterDetect = await detectForHumanize(
           candidate,
@@ -1760,6 +2457,7 @@ export async function runNovelChapterAiHumanizeHook(args: {
         ? undefined
         : `已改写 ${attempts} 轮仍未压到人工线（当前 ${finalDetect.probability}%，目标 ≤${target}%）`
     ),
+    zhuque_detection: zhuqueSummary,
   })
   await persistAiDetection(episodeId, ai_detection)
 

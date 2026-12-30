@@ -8,15 +8,22 @@ import {
   requireChapterHumanizeText,
 } from '../src/services/novel/novel-chapter-manual-humanize.js'
 import {
+  buildZhuqueHumanizeSummary,
+  checkHumanizeSegmentRewrite,
+  findHumanizeFactDrift,
   isHumanizeRewriteUsable,
   isZhuqueHumanizeImproved,
+  locateZhuqueRemainingSpans,
   normalizeHumanizeChapterLayout,
   runZhuqueGuidedHumanize,
   shouldAcceptHumanizePass,
   shouldContinueHumanizeRewriteLoop,
   shouldEnterHumanizeRewriteLoop,
 } from '../src/services/novel/novel-chapter-ai-humanize-hook.js'
+import { mergeEpisodeMetadata, parseEpisodeMetadata } from '../src/common/drama/episode-meta.js'
+import { isTextProviderFallbackError } from '../src/services/ai/ai.js'
 import type { ZhuqueDetectResult, ZhuqueSegment } from '../src/services/ai/ai-detect-zhuque.js'
+import { classifyTextLocallyAsZhuque } from '../src/services/ai/ai-detect-zhuque-local.js'
 import type { NovelMetadata } from '../src/common/novel/novel-meta.js'
 import {
   isAiHumanizeAutoEnabled,
@@ -167,6 +174,32 @@ if (!isHumanizeRewriteUsable(flushRewrite, src, { minRatio: 0.9 }).ok) {
   throw new Error('complete full rewrite must still be usable')
 }
 
+// 事实不漂移护栏：去 AI 味只改文风，不得改人名/数量/时间事实
+const factSrc = '秦默走到墙下，赵铁柱跟上来。周文远把舆图铺开，三百骑压过来。秦默回头看了赵铁柱一眼，三百二十七支箭码在席上。'
+if (!findHumanizeFactDrift(factSrc, factSrc.replaceAll('赵铁柱', '李四'))) {
+  throw new Error('renamed character must be rejected')
+}
+if (findHumanizeFactDrift(factSrc, factSrc.replaceAll('压过来', '压上来'))) {
+  throw new Error('pure wording change must pass fact guard')
+}
+if (!findHumanizeFactDrift(factSrc, factSrc.replaceAll('三百二十七', '三百'))) {
+  throw new Error('changed number must be rejected')
+}
+if (findHumanizeFactDrift(factSrc, factSrc.replace('三百骑', '300骑'))) {
+  throw new Error('numeric paraphrase 三百→300 should pass')
+}
+if (findHumanizeFactDrift('他捏起一支箭。', '他捻起一根箭。')) {
+  throw new Error('measure-word paraphrase 一支→一根 should not be treated as fact drift')
+}
+const factSeg = checkHumanizeSegmentRewrite({
+  source: factSrc,
+  rewritten: factSrc.replaceAll('赵铁柱', '李四'),
+  structural: false,
+})
+if (factSeg.ok || !factSeg.reason.includes('fact_drift')) {
+  throw new Error(`segment fact drift must be rejected: ${JSON.stringify(factSeg)}`)
+}
+
 // 手动整章改写提示：不再命令「全章换腔/八成句子重写」，改为只改 AI 腔 + 保留自然句 + 禁土话/禁并段/单引号不跨段
 import {
   AI_DEHUMANIZER_MANUAL_FULL_REWRITE_PROMPT,
@@ -179,6 +212,7 @@ import {
 } from '../src/services/ai/ai-dehumanizer.js'
 import {
   countDialectPastiche,
+  countInnerMonologueQuoteIssues,
   normalizeHumanizeMarkup,
   planHumanizeSurgery,
   restoreHumanizeParagraphPrefixes,
@@ -232,6 +266,35 @@ if (!manualUser.includes('旁白只垫肢体动作、方位和结果')
 if (!AI_DEHUMANIZER_MANUAL_FULL_REWRITE_PROMPT.includes('结构病理清单')
   || !AI_DEHUMANIZER_MANUAL_SEGMENT_PROMPT.includes('同结构短口令')) {
   throw new Error('manual prompts must target AI structural pathology (not character/window alignment)')
+}
+// 块级通用方法（c52→c59→c60 归纳）：整窗换主体叙述分布、末窗/首尾窗、潜热块停手，不含章节专名
+for (const requirement of [
+  '主体叙述',
+  '间接转述',
+  '心理段',
+  '首窗',
+  '0.45',
+  '100% 人工',
+  '潜在热块',
+]) {
+  if (!AI_DEHUMANIZER_MANUAL_FULL_REWRITE_PROMPT.includes(requirement)) {
+    throw new Error(`manual full rewrite prompt missing generic block-level rule: ${requirement}`)
+  }
+}
+for (const requirement of [
+  '主体叙述',
+  '间接转述',
+  '心理段',
+  '首/尾窗',
+  '0.45',
+  '潜在热块',
+]) {
+  if (!AI_DEHUMANIZER_MANUAL_SEGMENT_PROMPT.includes(requirement)) {
+    throw new Error(`manual segment prompt missing generic block-level rule: ${requirement}`)
+  }
+}
+if (!manualUser.includes('块级口径') || !manualUser.includes('100% 人工')) {
+  throw new Error('manual full rewrite user prompt must carry generic block-level guidance')
 }
 if (!manualUser.includes('不做') && !manualUser.includes('禁止新增北方土话')) {
   throw new Error('manual full rewrite user prompt must ban dialect pastiche')
@@ -340,6 +403,24 @@ const blocked = planHumanizeSurgery(sample, { blockingPatterns: 3 })
 if (blocked.kind !== 'full') {
   throw new Error('multiple blocking AI patterns should trigger full rewrite')
 }
+// 朱雀已定位目标窗时：覆盖率高 / 篇章短也按片段改，不退回整章重写
+const widePreferSpans = planHumanizeSurgery(sample, {
+  suspectedRawSpans: [{ start: 0, end: sample.length }],
+  riskWindows: [],
+  preferSpans: true,
+})
+if (widePreferSpans.kind !== 'spans' || widePreferSpans.spans.length < 1) {
+  throw new Error('preferSpans must stay on targeted spans even when coverage is high')
+}
+const shortChapter = sampleParas.slice(0, 2).join('\n')
+const shortPreferSpans = planHumanizeSurgery(shortChapter, {
+  suspectedRawSpans: [{ start: 0, end: 30 }],
+  riskWindows: [],
+  preferSpans: true,
+})
+if (shortPreferSpans.kind !== 'spans' || shortPreferSpans.spans.length < 1) {
+  throw new Error('preferSpans must stay on targeted spans for short chapters too')
+}
 
 // —— 引号/并段后处理与校验：模型爱把单引号心理写成跨段 ASCII ' 或把两人对白并段 ——
 const splitSpeakers = normalizeHumanizeMarkup('甲说：“走。”“等等。”')
@@ -359,6 +440,18 @@ if (!validateInnerMonologueQuotes('他心想：‘不能等。’').ok) {
 if (validateInnerMonologueQuotes('‘这话对。\n接下来说。').ok) {
   throw new Error('cross-paragraph inner monologue must be rejected')
 }
+// 回归：心理单引号闭合后正常接旁白（‘……。’他低头……）不是引号错位，不能拒收整篇改写稿
+const innerQuoteThenNarration = '‘两百四十两，三天，封地收回。’他低头看了眼自己领口磨白的旧锦袍。'
+if (!validateInnerMonologueQuotes(innerQuoteThenNarration).ok || countInnerMonologueQuoteIssues(innerQuoteThenNarration) !== 0) {
+  throw new Error('closed inner quote followed by narration must pass quote validation')
+}
+const innerQuoteUsable = isHumanizeRewriteUsable(
+  '正堂里挤满了人。\n他低头看了眼领口：‘两百四十两，三天，封地收回。’他攥紧了袖口。\n案上摊着几本旧账。',
+  '正堂里站满了人。\n他低头看了眼领口。\n案上摆着几本旧账。',
+)
+if (!innerQuoteUsable.ok) {
+  throw new Error(`inner quote followed by narration must stay usable: ${JSON.stringify(innerQuoteUsable)}`)
+}
 
 // —— 可用性护栏：土话爆量 / 段落并段漂移必须拒收（实测分别掉到 15% 与 21%）——
 if (countDialectPastiche(sample) !== 0) throw new Error('sample must have no dialect markers')
@@ -371,6 +464,15 @@ const mergedParas = sampleParas.slice(0, 14).join('\n')
 const driftReject = isHumanizeRewriteUsable(mergedParas, sample)
 if (driftReject.ok || !driftReject.reason.startsWith('paragraph_drift')) {
   throw new Error(`paragraph drift must be rejected: ${JSON.stringify(driftReject)}`)
+}
+// 回归：真人改写常把「动作+多轮对白」密段按说话节奏拆开（如 32 段→56 段），不能误判为碎片拒收
+const splitParas = sampleParas
+  .flatMap(p => [p.slice(0, p.indexOf('，')), p.slice(p.indexOf('，') + 1)])
+  .filter(Boolean)
+  .join('\n')
+const splitUsable = isHumanizeRewriteUsable(splitParas, sample)
+if (!splitUsable.ok) {
+  throw new Error(`natural paragraph splitting must stay usable: ${JSON.stringify(splitUsable)}`)
 }
 
 // —— 朱雀引导闭环：只能用朱雀真分定位/验收；疑似占比没真实下降必须保留原稿 ——
@@ -423,6 +525,53 @@ if (isZhuqueHumanizeImproved(
   { ratio_confidence: 0.62, risk_segment_count: 7 },
 )) throw new Error('same ratio with more risk segments must not count as improved')
 
+// 满格文本（ratio=100%、risk=N 段）上仍能识别真实提升：AI 段降级或置信度下降都算提升
+const saturatedBefore = makeZhuqueResult({
+  ratio: 1,
+  riskSegments: 2,
+  segments: [
+    { conf: 0.99, label: 1, start: 0, length: 300, text: sample.slice(0, 300) },
+    { conf: 0.9, label: 1, start: 300, length: 300, text: sample.slice(300, 600) },
+  ],
+})
+const saturatedAfter = makeZhuqueResult({
+  ratio: 1,
+  riskSegments: 2,
+  segments: [
+    { conf: 0.7, label: 2, start: 0, length: 300, text: sample.slice(0, 300) },
+    { conf: 0.6, label: 2, start: 300, length: 300, text: sample.slice(300, 600) },
+  ],
+})
+if (!isZhuqueHumanizeImproved(saturatedBefore, saturatedAfter)) {
+  throw new Error('saturated 100% text with AI segments downgraded or lower conf must count as improved')
+}
+if (isZhuqueHumanizeImproved(saturatedAfter, saturatedBefore)) {
+  throw new Error('saturated text with more AI segments / higher conf must not count as improved')
+}
+
+const sameCompositionBefore = makeZhuqueResult({
+  ratio: 1,
+  riskSegments: 2,
+  segments: [
+    { conf: 0.96, label: 2, start: 0, length: 300, text: sample.slice(0, 300) },
+    { conf: 0.94, label: 2, start: 300, length: 300, text: sample.slice(300, 600) },
+  ],
+})
+const sameCompositionAfter = makeZhuqueResult({
+  ratio: 1,
+  riskSegments: 2,
+  segments: [
+    { conf: 0.72, label: 2, start: 0, length: 300, text: sample.slice(0, 300) },
+    { conf: 0.66, label: 2, start: 300, length: 300, text: sample.slice(300, 600) },
+  ],
+})
+if (!isZhuqueHumanizeImproved(sameCompositionBefore, sameCompositionAfter)) {
+  throw new Error('same ratio/labels with lower segment confidence must count as improved')
+}
+if (isZhuqueHumanizeImproved(sameCompositionAfter, sameCompositionBefore)) {
+  throw new Error('same ratio/labels with higher segment confidence must not count as improved')
+}
+
 const zSource = sampleParas.join('\n\n')
 const zBaseline = makeZhuqueResult({
   ratio: 0.62,
@@ -437,22 +586,65 @@ const zImproved = makeZhuqueResult({
   riskSegments: 0,
   segments: [{ conf: 0.2, label: 0, start: 0, length: 300, text: sample.slice(0, 300) }],
 })
-let rewriteSpansCalls = 0
+let fullRewriteCalls = 0
+let acceptedDetectCalls = 0
+let acceptedSpans: Array<{ text: string }> = []
 const acceptedOut = await runZhuqueGuidedHumanize({
   text: zSource,
   maxAttempts: 2,
   deps: {
-    detect: async () => (rewriteSpansCalls === 0 ? zBaseline : zImproved),
-    rewriteSpans: async ({ prose }) => {
-      rewriteSpansCalls += 1
-      return { ok: true, content: normalizeHumanizeChapterLayout(prose.replaceAll('这一桩按老规矩办', '这桩照旧例办')) }
+    detect: async () => {
+      acceptedDetectCalls += 1
+      return acceptedDetectCalls === 1 ? zBaseline : zImproved
     },
-    rewriteFull: async () => zSource,
+    rewriteSpans: async ({ prose, spans }) => {
+      acceptedSpans = spans.map(s => ({ text: s.text }))
+      return {
+        ok: true,
+        content: normalizeHumanizeChapterLayout(prose.replaceAll('这一桩按老规矩办', '这桩照旧例办')),
+      }
+    },
+    rewriteFull: async ({ text }) => {
+      fullRewriteCalls += 1
+      return normalizeHumanizeChapterLayout(text.replaceAll('这一桩按老规矩办', '这桩照旧例办'))
+    },
   },
 })
 if (!acceptedOut.configured || !acceptedOut.ok) throw new Error('Zhuque loop must complete with mocked deps')
 if (acceptedOut.accepted !== 1 || acceptedOut.attempts !== 1) {
   throw new Error(`Zhuque loop should accept one improved attempt, got attempts=${acceptedOut.attempts} accepted=${acceptedOut.accepted}`)
+}
+// 定点改写：只把目标片段交给模型，整章正文不得进入重写 prompt
+if (fullRewriteCalls !== 0) {
+  throw new Error(`partial rewrite must not fall back to whole-chapter rewrite, got fullRewriteCalls=${fullRewriteCalls}`)
+}
+if (!acceptedSpans.length) throw new Error('targeted spans must be sent to rewriteSpans')
+if (acceptedSpans.some(s => s.text.length >= zSource.length)) {
+  throw new Error('targeted rewrite must only send the located spans, not the whole chapter')
+}
+
+// 片段改失败也不得回退整章重写（回退整章就等于每次把全部文章都塞给模型）
+let failedSurgeryFullCalls = 0
+const failedSurgeryOut = await runZhuqueGuidedHumanize({
+  text: zSource,
+  maxAttempts: 1,
+  deps: {
+    detect: async () => zBaseline,
+    rewriteSpans: async () => ({ ok: false, reason: 'segment:rejected' }),
+    rewriteFull: async ({ text }) => {
+      failedSurgeryFullCalls += 1
+      return normalizeHumanizeChapterLayout(text.replaceAll('这一桩按老规矩办', '这桩照旧例办'))
+    },
+  },
+})
+if (!failedSurgeryOut.configured || !failedSurgeryOut.ok) {
+  throw new Error('span surgery failure must still return an outcome')
+}
+if (failedSurgeryOut.accepted !== 0 || failedSurgeryOut.content !== zSource) {
+  throw new Error('span surgery failure must keep the original text')
+}
+if (failedSurgeryFullCalls !== 0) {
+  throw new Error(`span surgery failure must not fall back to whole-chapter rewrite, got ${failedSurgeryFullCalls}`)
 }
 if (acceptedOut.final.ratio_confidence !== 0.12) throw new Error('Zhuque loop must return improved final report')
 if (acceptedOut.warning) throw new Error('accepted Zhuque rewrite must not carry a failure warning')
@@ -491,6 +683,62 @@ if (!worseOut.warning || !worseOut.warning.includes('保留原稿')) {
   throw new Error(`regressed rewrite must carry warning, got ${JSON.stringify(worseOut.warning)}`)
 }
 
+// 满格 100% 文本：占比/风险段数不变但 AI 段降级、置信度下降时必须采纳并保存新稿
+let saturatedDetectCalls = 0
+const saturatedOut = await runZhuqueGuidedHumanize({
+  text: zSource,
+  maxAttempts: 1,
+  deps: {
+    detect: async () => {
+      saturatedDetectCalls += 1
+      return saturatedDetectCalls === 1 ? saturatedBefore : saturatedAfter
+    },
+    rewriteSpans: async ({ prose }) => ({
+      ok: true,
+      content: normalizeHumanizeChapterLayout(prose.replaceAll('这一桩按老规矩办', '这桩照旧例办')),
+    }),
+    rewriteFull: async ({ text }) => normalizeHumanizeChapterLayout(text.replaceAll('这一桩按老规矩办', '这桩照旧例办')),
+  },
+})
+if (!saturatedOut.configured || !saturatedOut.ok) {
+  throw new Error('saturated Zhuque loop must complete with mocked deps')
+}
+if (saturatedOut.accepted !== 1 || saturatedOut.content === zSource) {
+  throw new Error(`saturated improvement must be accepted, got accepted=${saturatedOut.accepted}`)
+}
+if (saturatedOut.final.ratio_confidence !== 1) {
+  throw new Error('saturated accepted candidate must still report ratio_confidence=1')
+}
+if (saturatedOut.warning) {
+  throw new Error(`accepted saturated rewrite must not carry warning, got ${JSON.stringify(saturatedOut.warning)}`)
+}
+
+// 朱雀接口调用失败回退本地同口径分类：闭环照常可跑（结果带 local_fallback，warning 标注非官方）
+const localAiHeavyText = [
+  '他目光扫过众人，嘴角勾起一抹冷笑，心中涌起一股寒意，仿佛一切都尽在掌握。',
+  '不是他不想走，而是没有退路。没有援兵，没有消息，只有沉默。',
+  '他深吸一口气，缓缓地说：“再等等。”',
+].join('\n').repeat(3)
+const localHumanText = '他把碗搁在桌上，抬头问：“还吃吗？”\n“吃。”她夹了一筷子菜。'.repeat(3)
+const fallbackOut = await runZhuqueGuidedHumanize({
+  text: localAiHeavyText,
+  maxAttempts: 2,
+  deps: {
+    detect: async (text) => classifyTextLocallyAsZhuque(text, { isMerge: false, reason: 'timeout' }),
+    rewriteSpans: async ({ prose }) => ({ ok: true, content: normalizeHumanizeChapterLayout(prose.replace(/[^\n]+/g, localHumanText)) }),
+    rewriteFull: async () => normalizeHumanizeChapterLayout(localHumanText),
+  },
+})
+if (!fallbackOut.configured || !fallbackOut.ok) {
+  throw new Error(`local fallback Zhuque loop must complete, got ${JSON.stringify(fallbackOut)}`)
+}
+if (!fallbackOut.baseline.local_fallback || !fallbackOut.final.local_fallback) {
+  throw new Error('local fallback results must carry local_fallback flag')
+}
+if (!fallbackOut.warning || !fallbackOut.warning.includes('本地同口径')) {
+  throw new Error(`local fallback outcome must warn non-official detection, got ${JSON.stringify(fallbackOut.warning)}`)
+}
+
 // 改写稿统一归一到平台阅读排版：顶格段落 + 段间空一行（不沿用源文缩进/单换行）
 if (normalizeHumanizeChapterLayout('第一段。\n第二段。') !== '第一段。\n\n第二段。') {
   throw new Error('normalizeHumanizeChapterLayout must separate paragraphs with a blank line')
@@ -500,6 +748,133 @@ if (normalizeHumanizeChapterLayout('　　第一段改。\n　　第二段改。
 }
 if (normalizeHumanizeChapterLayout(normalizeHumanizeChapterLayout('　　第一段。\n　　第二段。')) !== '第一段。\n\n第二段。') {
   throw new Error('normalizeHumanizeChapterLayout must be idempotent')
+}
+
+// —— 去 AI 味后的朱雀三档分数 + 未合格项记录 / 下次继续修改 ——
+const humanText = '天色刚亮，院里的人各自忙着手里的活，灶房飘出一阵饭香。'.repeat(10)
+const suspectedText = '他淡淡地笑了笑，眼中闪过一丝不易察觉的复杂情绪，仿佛一切尽在掌握。'.repeat(10)
+const aiText = '这一刻，空气中仿佛凝固了一般，一股无形的压力笼罩着在场的每一个人。'.repeat(10)
+const summaryProse = `${humanText}\n\n${suspectedText}\n\n${aiText}`
+const segLen = [humanText.length, suspectedText.length, aiText.length] as const
+const suspectedStart = segLen[0] + 2
+const aiStart = suspectedStart + segLen[1] + 2
+const summaryResult = makeZhuqueResult({
+  ratio: 0.7,
+  riskSegments: 2,
+  segments: [
+    { conf: 0.1, label: 0, start: 0, length: segLen[0], text: humanText },
+    { conf: 0.66, label: 2, start: suspectedStart, length: segLen[1], text: suspectedText },
+    { conf: 0.92, label: 1, start: aiStart, length: segLen[2], text: aiText },
+  ],
+})
+const summary = buildZhuqueHumanizeSummary({
+  final: summaryResult,
+  baseline: summaryResult,
+  attempts: 2,
+  accepted: 1,
+})
+if (summary.labels_ratio.human !== 0.3) throw new Error('summary must carry human ratio')
+if (summary.remaining_count !== 2 || summary.remaining.length !== 2) {
+  throw new Error(`summary must record remaining non-human segments, got ${summary.remaining_count}`)
+}
+if (summary.remaining[0]!.label !== 'suspected_ai' || summary.remaining[1]!.label !== 'ai') {
+  throw new Error('summary remaining must preserve suspected/AI labels')
+}
+if (!summary.remaining[0]!.text?.includes('淡淡地笑了笑')) {
+  throw new Error('summary remaining must keep source snippet for next-click targeting')
+}
+
+const metaWithZhuque = mergeEpisodeMetadata(null, {
+  ai_detection: {
+    probability: 10,
+    confidence: 'low',
+    verdict: 'likely_human',
+    char_count: summaryProse.length,
+    content_hash: 'hash',
+    detected_at: new Date().toISOString(),
+    signals: [],
+    zhuque_detection: summary,
+  },
+})
+const parsedMeta = parseEpisodeMetadata(metaWithZhuque)
+if (parsedMeta.ai_detection?.zhuque_detection?.remaining_count !== 2) {
+  throw new Error('zhuque_detection summary must survive episode metadata parse')
+}
+if (parsedMeta.ai_detection?.zhuque_detection?.labels_ratio.ai !== summary.labels_ratio.ai) {
+  throw new Error('zhuque_detection labels_ratio must survive metadata parse')
+}
+
+// 正文前部新增内容后，下次点击仍能按摘录重新定位未合格片段
+const shiftedProse = `新写的开头段落。\n\n${summaryProse}`
+const locatedSpans = locateZhuqueRemainingSpans(shiftedProse, parsedMeta.ai_detection?.zhuque_detection?.remaining)
+if (locatedSpans.length !== 2) {
+  throw new Error(`previous remaining must be located in shifted prose, got ${locatedSpans.length}`)
+}
+const firstLocatedText = shiftedProse.slice(locatedSpans[0]!.start, locatedSpans[0]!.end)
+if (!firstLocatedText.includes('淡淡地笑了笑')) {
+  throw new Error('located previous remaining span must cover the recorded segment')
+}
+
+// 下次点击去 AI 味：传入上次未合格记录时，改写范围必须覆盖这些片段
+const improvedForContinuation = makeZhuqueResult({
+  ratio: 0.3,
+  riskSegments: 1,
+  segments: [
+    { conf: 0.1, label: 0, start: 0, length: segLen[0], text: humanText },
+    { conf: 0.2, label: 0, start: suspectedStart, length: segLen[1], text: suspectedText },
+    { conf: 0.6, label: 2, start: aiStart, length: segLen[2], text: aiText },
+  ],
+})
+let continuationDetectCalls = 0
+let continuationSpans: Array<{ text: string }> = []
+const continuationOut = await runZhuqueGuidedHumanize({
+  text: shiftedProse,
+  maxAttempts: 1,
+  previousRemaining: parsedMeta.ai_detection?.zhuque_detection?.remaining,
+  deps: {
+    detect: async () => {
+      continuationDetectCalls += 1
+      if (continuationDetectCalls === 1) {
+        // 模拟当前基线检测位置前移（新增开头后重新检测）
+        const prefixLen = shiftedProse.length - summaryProse.length
+        return makeZhuqueResult({
+          ratio: 0.7,
+          riskSegments: 2,
+          segments: [
+            { conf: 0.1, label: 0, start: 0, length: prefixLen + segLen[0], text: shiftedProse.slice(0, prefixLen + segLen[0]) },
+            { conf: 0.66, label: 2, start: prefixLen + suspectedStart, length: segLen[1], text: suspectedText },
+            { conf: 0.92, label: 1, start: prefixLen + aiStart, length: segLen[2], text: aiText },
+          ],
+        })
+      }
+      return improvedForContinuation
+    },
+    rewriteSpans: async ({ spans }) => {
+      continuationSpans = spans.map(s => ({ text: s.text }))
+      return { ok: true, content: normalizeHumanizeChapterLayout(shiftedProse.replace('淡淡地笑了笑', '只是笑了一下')) }
+    },
+    rewriteFull: async ({ text }) => normalizeHumanizeChapterLayout(text.replace('淡淡地笑了笑', '只是笑了一下')),
+  },
+})
+if (!continuationOut.configured || !continuationOut.ok) {
+  throw new Error('continuation Zhuque loop must complete with mocked deps')
+}
+if (!continuationSpans.some(s => s.text.includes('淡淡地笑了笑'))) {
+  throw new Error('next-click rewrite must continue with the previously remaining segments')
+}
+
+// —— 模型限流/余额不足应触发自动切换其他文本模型 ——
+if (!isTextProviderFallbackError(new Error('User API Key Rate limit exceeded. Reduce request frequency or upgrade your plan.'))) {
+  throw new Error('kimi rate limit error must trigger text model fallback')
+}
+if (!isTextProviderFallbackError(new Error('429 Too Many Requests'))) {
+  throw new Error('429 error must trigger text model fallback')
+}
+if (!isTextProviderFallbackError(new Error('Insufficient quota for this API key'))) {
+  throw new Error('quota error must trigger text model fallback')
+}
+if (isTextProviderFallbackError(new Error('Invalid request body: messages is required'))) {
+  throw new Error('normal 400 parameter error must not trigger model fallback')
 }
 
 console.log('verify-chapter-manual-humanize OK')

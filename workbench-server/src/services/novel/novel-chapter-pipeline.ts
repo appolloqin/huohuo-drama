@@ -18,7 +18,11 @@ import {
   resolveFullChapterForAudit,
 } from './novel-causal-chain/index.js'
 import { hashNovelContent } from '../ai/ai-text-detection.js'
-import { mergeEpisodeMetadata, parseEpisodeMetadata } from '../../common/drama/episode-meta.js'
+import {
+  mergeEpisodeMetadata,
+  parseEpisodeMetadata,
+  type ZhuqueHumanizeRemainingItem,
+} from '../../common/drama/episode-meta.js'
 import * as episodesRepo from '../../db/repos/episodes/index.js'
 import { now } from '../../common/http/response.js'
 import {
@@ -180,16 +184,21 @@ export async function runGuardedAiHumanize(args: {
   prevTail: string
   chapterOutline?: string
   force?: boolean
+  /** 上次去 AI 味记录仍未合格的分段（手动继续处理） */
+  previousZhuqueRemaining?: ZhuqueHumanizeRemainingItem[]
 }): Promise<{
   content: string
   ai_detection: EpisodeAiDetection | null
   causal_change_record?: string | null
   humanize_attempts: number
+  /** 改写稿被护栏回退到原稿时的具体原因（面板/接口报错直接展示） */
+  reverted_reason?: string
 }> {
   const {
     episodeId, chapterNumber, meta, billing, onProgress, prevTail, chapterOutline,
   } = args
   const beforeHumanize = args.content
+  let revertedReason: string | undefined
   try {
     const beforeCold = chapterNumber >= 2 && !!detectChapterSeamColdOpen({
       content: beforeHumanize,
@@ -205,18 +214,23 @@ export async function runGuardedAiHumanize(args: {
       billing,
       onProgress,
       force: args.force,
+      previousZhuqueRemaining: args.previousZhuqueRemaining,
     })
     let content = humanizeOut.content
     let aiDetection = humanizeOut.ai_detection
-    const afterCold = chapterNumber >= 2 && !!detectChapterSeamColdOpen({
-      content,
-      chapterNumber,
-      prevChapterTail: prevTail,
-      chapterOutline,
-    })
+    const afterColdHit = chapterNumber >= 2
+      ? detectChapterSeamColdOpen({
+          content,
+          chapterNumber,
+          prevChapterTail: prevTail,
+          chapterOutline,
+        })
+      : null
+    const afterCold = !!afterColdHit
     if (afterCold && !beforeCold) {
-      logTaskWarn('Novel', 'humanize-reverted-cold-open', { chapterNumber })
+      logTaskWarn('Novel', 'humanize-reverted-cold-open', { chapterNumber, message: afterColdHit.message })
       content = beforeHumanize
+      revertedReason = `去 AI 味改写稿未通过章缝冷开篇校验：${afterColdHit.message || '开篇未承接上章或未进入本章前段拍点'}`
     }
     if (chapterNumber >= 2 && prevTail.trim()) {
       const { stripSeamReplayOpening, detectChapterSeamReplay } = await import('./novel-chapter-seam.js')
@@ -234,8 +248,9 @@ export async function runGuardedAiHumanize(args: {
         chapterOutline,
       })
       if (afterSeam && isLexicalSeam(afterSeam.message) && !isLexicalSeam(beforeSeam?.message)) {
-        logTaskWarn('Novel', 'humanize-reverted-seam-replay', { chapterNumber })
+        logTaskWarn('Novel', 'humanize-reverted-seam-replay', { chapterNumber, message: afterSeam.message })
         content = beforeHumanize
+        revertedReason = `去 AI 味改写稿开头与上章末尾高度重合（章缝回放）：${afterSeam.message || '需改写开头承接方式'}`
       } else if (afterSeam && isLexicalSeam(afterSeam.message)) {
         const purged = stripSeamReplayOpening({
           content,
@@ -249,6 +264,16 @@ export async function runGuardedAiHumanize(args: {
         }
       }
     }
+    // 护栏把正文回退到原稿后，hook 落库的 ai_detection 对应的是被丢弃的改写稿，
+    // 与当前正文口径不一致：清掉，避免面板显示错误分数/轮次。
+    if (revertedReason && content === beforeHumanize) {
+      aiDetection = null
+      try {
+        const ep = await episodesRepo.findEpisodeById(episodeId)
+        const metadata = mergeEpisodeMetadata(ep?.metadata, { ai_detection: undefined })
+        await episodesRepo.updateEpisode(episodeId, { metadata, updatedAt: now() })
+      } catch { /* ignore */ }
+    }
     return {
       content,
       ai_detection: aiDetection,
@@ -256,6 +281,7 @@ export async function runGuardedAiHumanize(args: {
         ? undefined
         : humanizeOut.causal_change_record,
       humanize_attempts: humanizeOut.humanize_attempts,
+      reverted_reason: revertedReason,
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err)

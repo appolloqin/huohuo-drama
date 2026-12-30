@@ -12,6 +12,7 @@ import {
   resolveAiHumanizeMax,
   type NovelMetadata,
 } from '../../common/novel/novel-meta.js'
+import { parseEpisodeMetadata } from '../../common/drama/episode-meta.js'
 import { now } from '../../common/http/response.js'
 import { saveChapterContent } from './novel-chapter-service.js'
 import { updateNovelChapter } from './novel-route-service.js'
@@ -60,6 +61,9 @@ export async function manualHumanizeNovelChapter(args: {
   const prevTail = args.chapterNumber >= 2
     ? await loadPrevChapterContentTail(args.dramaId, args.chapterNumber)
     : ''
+  // 上次去 AI 味保存时记录的未合格分段：本次点击优先继续改这些片段。
+  const previousDetection = parseEpisodeMetadata(args.episodeMetadata).ai_detection
+  const previousZhuqueRemaining = previousDetection?.zhuque_detection?.remaining ?? []
   const humanizeOut = await runGuardedAiHumanize({
     content: text,
     episodeId: args.episodeId,
@@ -69,11 +73,13 @@ export async function manualHumanizeNovelChapter(args: {
     prevTail,
     chapterOutline: args.chapterOutline,
     force: true,
+    previousZhuqueRemaining,
   })
 
   // 手动按钮必须有可见结果：所有轮次都没产出可用改写时直接报错，前端保留原稿并提示原因
   if (humanizeOut.content.trim() === text.trim() && humanizeOut.humanize_attempts > 0) {
-    const reason = humanizeOut.ai_detection?.humanize_warning
+    const reason = humanizeOut.reverted_reason
+      || humanizeOut.ai_detection?.humanize_warning
       || '去 AI 味未产生有效改写，已保留原稿'
     throw new Error(reason)
   }

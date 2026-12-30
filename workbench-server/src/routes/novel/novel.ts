@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import type { Context } from 'hono'
 import { success, badRequest, notFound, now } from '../../common/http/response.js'
 import { toSnakeCase } from '../../common/http/transform.js'
 import { getAuthUser } from '../../common/auth/http-auth.js';
@@ -7,9 +8,17 @@ import { assertUserCanGenerate } from '../../services/credits/credits.js'
 import {
   createNovelChapter,
   listNovelChapters,
+  persistNovelChapterProse,
   updateNovelChapter,
   updateNovelDrama,
 } from '../../services/novel/novel-route-service.js'
+import {
+  beginNovelChapterTask,
+  chapterTaskConflictMessage,
+  getActiveNovelChapterTask,
+  type NovelChapterTaskKind,
+  type NovelChapterTaskSnapshot,
+} from '../../services/novel/novel-chapter-task.js'
 import { logTaskError, logTaskStart, logTaskSuccess, logTaskWarn } from '../../common/task/task-logger.js'
 import {
   buildContinueNovelMessages,
@@ -148,6 +157,34 @@ function resolveContinueSegmentChars(body: { length?: unknown }, meta: NovelMeta
   const fromMeta = meta.continue_segment_chars
   if (fromMeta && fromMeta >= 200 && fromMeta <= 8000) return fromMeta
   return 800
+}
+
+function chapterTaskConflictResponse(c: Context, active: NovelChapterTaskSnapshot) {
+  return c.json({
+    code: 409,
+    message: chapterTaskConflictMessage(active),
+    data: { task: active },
+  }, 409)
+}
+
+/** 与前端 shouldRevertForFailedAudit 同口径：审校/大纲硬拒时不落库 */
+function shouldPersistGeneratedChapter(args: {
+  content: string
+  hardReject?: boolean
+  outlineCompliance?: {
+    passed?: boolean
+    hardReject?: boolean
+    reasons?: Array<{ code?: string }>
+  } | null
+  check?: { passed?: boolean } | null
+}): boolean {
+  if (!String(args.content || '').trim()) return false
+  if (args.hardReject === true) return false
+  const oc = args.outlineCompliance
+  if (oc?.hardReject === true) return false
+  if (oc?.passed === false && (oc.reasons || []).some(r => r?.code === 'chapter_seam_cold_open')) return false
+  if (args.check && args.check.passed === false) return false
+  return true
 }
 
 const app = new Hono()
@@ -547,6 +584,17 @@ app.get('/chapters/:id/brief', async (c) => {
   })
 })
 
+// GET /novel/chapters/:id/active-task — 本章是否有后台长任务在跑（刷新后恢复按钮禁用态）
+app.get('/chapters/:id/active-task', async (c) => {
+  const user = getAuthUser(c)
+  const id = Number(c.req.param('id'))
+  const pack = await episodeAndDramaForUser(id, user.id)
+  if (!pack || !isNovelProject(pack.drama)) return notFound(c, '章节不存在')
+  return success(c, {
+    active: getActiveNovelChapterTask(id, user.id),
+  })
+})
+
 // GET /novel/dramas/:id/continuity — 全书当前状态与各章账本摘要
 app.get('/dramas/:id/continuity', async (c) => {
   const user = getAuthUser(c)
@@ -577,6 +625,8 @@ app.post('/chapters/:id/humanize', async (c) => {
   if (!prose.trim()) return badRequest(c, '去 AI 味需要本章已有正文')
 
   const { text: chapterOutline } = resolveChapterOutline(pack)
+  const task = beginNovelChapterTask({ chapterId: id, dramaId: pack.drama.id, userId: user.id, kind: 'humanize' })
+  if (!task.ok) return chapterTaskConflictResponse(c, task.active)
   logTaskStart('Novel', 'manual-humanize', { chapterId: id, chars: prose.length })
   try {
     const out = await manualHumanizeNovelChapter({
@@ -598,6 +648,8 @@ app.post('/chapters/:id/humanize', async (c) => {
   } catch (err: any) {
     logTaskError('Novel', 'manual-humanize', { chapterId: id, error: err?.message })
     return badRequest(c, err?.message || '去 AI 味失败')
+  } finally {
+    task.finish()
   }
 })
 
@@ -1155,6 +1207,8 @@ app.post('/chapters/:id/continue', async (c) => {
     chapterOutline,
   }
 
+  const task = beginNovelChapterTask({ chapterId: id, dramaId: pack.drama.id, userId: user.id, kind: 'continue' })
+  if (!task.ok) return chapterTaskConflictResponse(c, task.active)
   logTaskStart('Novel', 'continue', { chapterId: id })
   try {
     let segment = await continueNovelChapter(
@@ -1191,6 +1245,10 @@ app.post('/chapters/:id/continue', async (c) => {
         billing: novelTextBilling(user, '小说续写一致性审校', id),
       })
     }
+    if (segment.trim()) {
+      // 后台落盘：即使页面刷新/断线，续写结果也不会丢
+      await persistNovelChapterProse(id, `${existingText}${segment}`)
+    }
     logTaskSuccess('Novel', 'continue', {
       chapterId: id,
       segmentLen: segment.length,
@@ -1208,6 +1266,8 @@ app.post('/chapters/:id/continue', async (c) => {
     logTaskError('Novel', 'continue', { chapterId: id, error: err.message })
     if (isContinuityRewriteAbortError(err)) return badRequest(c, err.message)
     return badRequest(c, err.message || '续写失败')
+  } finally {
+    task.finish()
   }
 })
 
@@ -1246,6 +1306,8 @@ app.post('/chapters/:id/continue/stream', async (c) => {
 
   const { messages, options } = await buildContinueNovelMessages(continueArgs)
 
+  const task = beginNovelChapterTask({ chapterId: id, dramaId: pack.drama.id, userId: user.id, kind: 'continue' })
+  if (!task.ok) return chapterTaskConflictResponse(c, task.active)
   logTaskStart('Novel', 'continue-stream', { chapterId: id })
   const billing = novelTextBilling(user, '小说续写（流式）', id)
   return streamChatCompletionWithPolish(c, messages, { ...options, billing }, draft =>
@@ -1283,6 +1345,10 @@ app.post('/chapters/:id/continue/stream', async (c) => {
           billing: novelTextBilling(user, '小说续写一致性审校', id),
         })
       }
+      if (segment.trim()) {
+        // 后台落盘：页面刷新/SSE 断开后任务仍会跑完并保存续写结果
+        await persistNovelChapterProse(id, `${existingText}${segment}`)
+      }
       return {
         content: segment,
         continuity_check,
@@ -1291,6 +1357,7 @@ app.post('/chapters/:id/continue/stream', async (c) => {
         rewrite_attempts: craftOut.rewriteAttempts,
       }
     },
+    { onClose: () => task.finish() },
   )
 })
 
@@ -1394,7 +1461,11 @@ app.post('/chapters/:id/generate/stream', async (c) => {
   const billing = novelTextBilling(user, rewriteMode ? '小说章节重写（流式）' : '小说章节生成（流式）', id)
   const skipCheck = body.skip_continuity_check === true
 
+  const taskKind: NovelChapterTaskKind = rewriteMode ? 'rewrite' : 'generate'
+
   if (useBeatSequential) {
+    const beatTask = beginNovelChapterTask({ chapterId: id, dramaId: pack.drama.id, userId: user.id, kind: taskKind })
+    if (!beatTask.ok) return chapterTaskConflictResponse(c, beatTask.active)
     logTaskStart('Novel', 'generate-chapter-stream', {
       chapterId: id,
       targetLength,
@@ -1430,6 +1501,14 @@ app.post('/chapters/:id/generate/stream', async (c) => {
             onProgress: (status) => send({ phase: 'review', status }),
           })
           const hardReject = post.hard_reject === true || post.outline_compliance?.hardReject === true
+          if (!hardReject && shouldPersistGeneratedChapter({
+            content: post.content,
+            outlineCompliance: post.outline_compliance,
+            check: post.check,
+          })) {
+            // 后台落盘：页面刷新后任务仍跑完并写入正文
+            await persistNovelChapterProse(id, post.content)
+          }
           logTaskSuccess('Novel', 'generate-chapter-stream', {
             chapterId: id,
             len: hardReject ? 0 : post.content.length,
@@ -1513,6 +1592,9 @@ app.post('/chapters/:id/generate/stream', async (c) => {
               await episodesRepo.updateEpisode(id, { metadata: cleared, updatedAt: now() })
             } catch { /* ignore */ }
           }
+          if (shouldPersistGeneratedChapter({ content: body, check: continuity_check })) {
+            await persistNovelChapterProse(id, body)
+          }
           logTaskSuccess('Novel', 'generate-chapter-stream', {
             chapterId: id,
             len: body.length,
@@ -1540,11 +1622,13 @@ app.post('/chapters/:id/generate/stream', async (c) => {
         })
         send({ error: err?.message || '生成失败' })
       }
-    })
+    }, { onClose: () => beatTask.finish() })
   }
 
   const { messages, options, minLen, maxLen } = await buildGenerateNovelChapterMessages(generateArgs)
 
+  const task = beginNovelChapterTask({ chapterId: id, dramaId: pack.drama.id, userId: user.id, kind: taskKind })
+  if (!task.ok) return chapterTaskConflictResponse(c, task.active)
   logTaskStart('Novel', 'generate-chapter-stream', { chapterId: id, targetLength, maxLen, rewrite: rewriteMode })
   return streamChatCompletionWithPolish(
     c,
@@ -1629,6 +1713,15 @@ app.post('/chapters/:id/generate/stream', async (c) => {
           onProgress: (status) => notify?.({ phase: 'review', status }),
         })
         const hardReject = post.hard_reject === true
+        if (shouldPersistGeneratedChapter({
+          content: post.content,
+          hardReject,
+          outlineCompliance: post.outline_compliance,
+          check: post.check,
+        })) {
+          // 后台落盘：页面刷新后任务仍跑完并写入正文
+          await persistNovelChapterProse(id, post.content)
+        }
         logTaskSuccess('Novel', 'generate-chapter-stream', {
           chapterId: id,
           len: hardReject ? 0 : (post.content || '').length,
@@ -1707,6 +1800,9 @@ app.post('/chapters/:id/generate/stream', async (c) => {
             await episodesRepo.updateEpisode(id, { metadata: cleared, updatedAt: now() })
           } catch { /* ignore */ }
         }
+        if (shouldPersistGeneratedChapter({ content: body, check: continuity_check })) {
+          await persistNovelChapterProse(id, body)
+        }
         logTaskSuccess('Novel', 'generate-chapter-stream', {
           chapterId: id,
           len: body.length,
@@ -1723,6 +1819,7 @@ app.post('/chapters/:id/generate/stream', async (c) => {
         }
       }
     },
+    { onClose: () => task.finish() },
   )
 })
 
@@ -1781,6 +1878,13 @@ app.post('/chapters/:id/generate', async (c) => {
     return badRequest(c, '重写需要本章已有正文')
   }
 
+  const task = beginNovelChapterTask({
+    chapterId: id,
+    dramaId: pack.drama.id,
+    userId: user.id,
+    kind: rewriteMode ? 'rewrite' : 'generate',
+  })
+  if (!task.ok) return chapterTaskConflictResponse(c, task.active)
   logTaskStart('Novel', 'generate-chapter', { chapterId: id, rewrite: rewriteMode })
   try {
     const strictContinuity = body.skip_continuity_rewrite === true
@@ -1852,6 +1956,8 @@ app.post('/chapters/:id/generate', async (c) => {
   } catch (err: any) {
     logTaskError('Novel', 'generate-chapter', { chapterId: id, error: err.message })
     return badRequest(c, err.message || '生成失败')
+  } finally {
+    task.finish()
   }
 })
 

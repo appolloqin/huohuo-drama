@@ -9,6 +9,7 @@ import {
   type ZhuqueRuntimeConfig,
 } from '../src/services/ai/ai-detect-zhuque.js'
 import { buildProviderProbeSpec, runProviderConnectivityProbe } from '../src/routes/ai/ai-config-probe.js'
+import { decodeZhuqueBlocks } from '../src/common/novel/zhuque-block.js'
 
 // 1) 纯函数：官方响应 → 稳定结构
 // position 实测为 [起点, 长度]（不是 [起点, 终点]）：
@@ -157,6 +158,96 @@ globalThis.fetch = (async () => new Response(JSON.stringify({ status: 'error', m
   headers: { 'Content-Type': 'application/json' },
 })) as typeof fetch
 await assert.rejects(() => detectTextWithZhuque('hello world', { config: testConfig }), /quota exceeded/)
+
+// 5b) 朱雀调用失败 → 本地同口径分类回退（同形结果，供去 AI 味块解码/定位/展示复用）
+{
+  const aiHeavyText = [
+    '他目光扫过众人，嘴角勾起一抹冷笑，心中涌起一股寒意，仿佛一切都尽在掌握。',
+    '夜色如墨，空气中弥漫着令人窒息的寂静，死寂笼罩着整座大厅。',
+    '不是他不想走，而是没有退路。没有援兵，没有消息，只有沉默。',
+    '他深吸一口气，缓缓地说：“再等等。”',
+  ].join('\n').repeat(3)
+  const failed = await detectTextWithZhuque(aiHeavyText, {
+    config: testConfig,
+    localFallback: true,
+  })
+  assert.equal(failed.provider, 'zhuque', 'local fallback keeps zhuque provider shape')
+  assert.equal(failed.local_fallback, true, 'fallback result marked local_fallback')
+  assert.match(String(failed.fallback_reason), /quota exceeded/, 'fallback carries remote reason')
+  assert.match(String(failed.analysis_note), /本地近似分类/, 'analysis_note marks local fallback')
+  assert.equal(failed.is_merge, false)
+  assert.equal(failed.segment_count, failed.segments.length)
+  assert.ok(failed.segments.length >= 2, 'long text splits into multiple windows')
+  // 位置连续覆盖 trim 后全文
+  assert.equal(failed.segments[0]!.position![0], 0)
+  assert.equal(failed.segments[failed.segments.length - 1]!.position![1], aiHeavyText.trim().length)
+  for (let i = 1; i < failed.segments.length; i++) {
+    assert.equal(failed.segments[i]!.position![0], failed.segments[i - 1]!.position![1], 'contiguous positions')
+  }
+  // 邻块均分机制：可被 decodeZhuqueBlocks 解码
+  const decoded = decodeZhuqueBlocks(
+    failed.segments.map(s => ({ conf: s.conf, position: s.position, text: s.text })),
+  )
+  assert.equal(decoded.ok, true, `local fallback window confs must decode into blocks: ${decoded.reason || ''}`)
+  assert.ok(decoded.residual <= 0.02, `local block decode residual ${decoded.residual}`)
+  assert.equal(decoded.blocks.length, failed.segments.length - 1)
+  // label 与 conf 阈值一致
+  for (const seg of failed.segments) {
+    if (seg.conf > 0.5) assert.notEqual(seg.label, 0, 'conf>0.5 must not be human')
+    else assert.equal(seg.label, 0, 'conf<=0.5 must be human')
+    if (seg.conf >= 0.8) assert.equal(seg.label_name, 'ai')
+    else if (seg.conf > 0.5) assert.equal(seg.label_name, 'suspected_ai')
+  }
+  // ratio_confidence = 疑似+AI 原始字符占比；labels_ratio 按字符权重
+  const totalChars = failed.segments.reduce((a, s) => a + s.char_count, 0)
+  const riskChars = failed.segments.filter(s => s.label_name !== 'human').reduce((a, s) => a + s.char_count, 0)
+  assert.ok(Math.abs(failed.ratio_confidence - riskChars / totalChars) < 0.001, 'ratio = risk char share')
+  assert.ok(
+    Math.abs(failed.labels_ratio.human + failed.labels_ratio.ai + failed.labels_ratio.suspected_ai - 1) < 0.002,
+    'labels_ratio sums to 1',
+  )
+  assert.equal(failed.risk_segment_count, failed.segments.filter(s => s.label_name !== 'human').length)
+  assert.equal(failed.usage.total_tokens, null)
+  assert.ok(failed.softmax_confidence >= Math.max(...failed.segments.map(s => s.conf)) - 1e-9, 'softmax is block max')
+  // 结构化 AI 文本应打到疑似/AI 区间（本地有定位能力）
+  assert.ok(failed.ratio_confidence > 0.5, `AI-ish text should be flagged, got ${failed.ratio_confidence}`)
+
+  // 明显人写的轻量文本：分更低
+  const plain = await detectTextWithZhuque('他把碗搁在桌上，抬头看了眼门口，又低下头接着吃。', {
+    config: testConfig,
+    localFallback: true,
+  })
+  assert.equal(plain.local_fallback, true)
+  assert.ok(plain.ratio_confidence < failed.ratio_confidence, 'plain text scores lower than AI-ish text')
+  assert.equal(plain.segments.length, 1, 'short text = single window')
+
+  // collectZhuqueRiskRawSpans 可直接消费本地回退结果
+  const localSpans = collectZhuqueRiskRawSpans(failed, aiHeavyText, { borderConf: 0.45 })
+  assert.ok(localSpans.length >= 1, 'risk spans collectable from local fallback result')
+
+  // is_merge=true：相邻同标签窗合并为展示段，位置仍连续
+  const merged = await detectTextWithZhuque(aiHeavyText, {
+    config: testConfig,
+    localFallback: true,
+    isMerge: true,
+  })
+  assert.equal(merged.is_merge, true)
+  assert.ok(merged.segments.length >= 1 && merged.segments.length <= failed.segments.length)
+  for (let i = 1; i < merged.segments.length; i++) {
+    assert.notEqual(merged.segments[i]!.label, merged.segments[i - 1]!.label, 'merged adjacent labels differ')
+    assert.equal(merged.segments[i]!.position![0], merged.segments[i - 1]!.position![1])
+  }
+  assert.equal(merged.segments[0]!.order, 1)
+
+  // 缺 Key 仍按配置错误抛出（不静默回退）
+  await assert.rejects(
+    () => detectTextWithZhuque(aiHeavyText, {
+      config: { ...testConfig, api_key: '' },
+      localFallback: true,
+    }),
+    /API Key/,
+  )
+}
 
 // 6) 设置页连通性探测 spec
 const probeSpec = buildProviderProbeSpec('detect', 'zhuque', testConfig.base_url, 'zhuque-text', 'test-key')
